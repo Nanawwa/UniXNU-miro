@@ -72,9 +72,21 @@ policy_command += ['-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror']
 result = subprocess.run(policy_command, cwd=policy_record['directory'], capture_output=True, text=True, timeout=120)
 if result.returncode:
     raise SystemExit(result.stdout[-4000:] + result.stderr[-4000:])
+# Stage 0 USB read-only probe (kits/miro/QcomUsbProbe.c). It registers itself with
+# STARTUP(KPRINTF, ...), so it only runs when something references the unit: this
+# archive is linked with -force_load, which is what keeps the startup entry in the
+# __BOOTDATA,__init_entry_set section. The kernel's own osfmk record is used because
+# kern/startup.h is an osfmk header.
+probe_source = ROOT / 'kits/miro/QcomUsbProbe.c'
+probe_obj = OUT / 'QcomUsbProbe.o'
+probe_command = [str(probe_source) if arg == str(source) else str(probe_obj) if arg == str(obj) else arg for arg in command]
+probe_command += ['-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror']
+result = subprocess.run(probe_command, cwd=record['directory'], capture_output=True, text=True, timeout=120)
+if result.returncode:
+    raise SystemExit(result.stdout[-4000:] + result.stderr[-4000:])
 archive = OUT / 'libMiroBootLog.a'
 archive.unlink(missing_ok=True)
-subprocess.run(['xcrun', 'ar', 'rcs', str(archive), str(obj), str(proc_obj), str(fault_obj), str(policy_obj)], check=True)
+subprocess.run(['xcrun', 'ar', 'rcs', str(archive), str(obj), str(proc_obj), str(fault_obj), str(policy_obj), str(probe_obj)], check=True)
 (OUT / 'build-report.json').write_text(json.dumps({
     'source_sha256': __import__('hashlib').sha256(source.read_bytes()).hexdigest(),
     'archive_sha256': __import__('hashlib').sha256(archive.read_bytes()).hexdigest(),
