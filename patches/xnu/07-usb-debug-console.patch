@@ -1,0 +1,1072 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bb558ee..788fd3f 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1,3 +1,4 @@
++#include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2000-2021 Apple Inc. All rights reserved.
+  *
+@@ -107,6 +108,13 @@
+ #include <kern/zalloc.h>
+ #include <kern/ux_handler.h>            /* for ux_handler_setup() */
+ #include <kern/sched_hygiene.h>
++#if XNU_QCOM_USB_DEBUG
++#include <QcomXnuUsbDebug.h>
++/* Not visible to this translation unit without MACH_KERNEL_PRIVATE. */
++#include <kern/cpu_number.h>
++#include <kern/processor.h>
++#include <kern/debug.h>
++#endif
+ 
+ #if (DEVELOPMENT || DEBUG)
+ #include <kern/debug.h>
+@@ -478,9 +486,95 @@ bsd_rooted_ramdisk(void)
+  * of the tro_ucred field so that the uthread structure can be
+  * used like any other.
+  */
++#if DEVELOPMENT || DEBUG
++extern kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
++volatile int native_apfs_load_status = -1;
++volatile uint32_t native_apfs_registered = 0;
++volatile uintptr_t native_apfs_vfsops = 0;
++
++__attribute__((noinline)) void
++native_apfs_probe_checkpoint(void)
++{
++	__asm__ volatile("" ::: "memory");
++}
++
++static void
++native_apfs_load_probe(void)
++{
++	int enabled = 0;
++	if (!PE_parse_boot_argn("offline-apfs-load", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	native_apfs_load_status = OSKextLoadKextWithIdentifier("com.apple.filesystems.apfs");
++	mount_list_lock();
++	for (struct vfstable *entry = vfsconf; entry; entry = entry->vfc_next) {
++		if (!strncmp(entry->vfc_name, "apfs", MFSNAMELEN)) {
++			native_apfs_registered = 1;
++			native_apfs_vfsops = (uintptr_t)entry->vfc_vfsops;
++			break;
++		}
++	}
++	mount_list_unlock();
++	native_apfs_probe_checkpoint();
++}
++
++volatile int native_iogpu_load_status = -1;
++
++__attribute__((noinline)) void
++native_iogpu_probe_checkpoint(void)
++{
++	__asm__ volatile("" ::: "memory");
++}
++
++static void
++native_iogpu_load_probe(void)
++{
++	int enabled = 0;
++	if (!PE_parse_boot_argn("offline-iogpu-load", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	native_iogpu_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
++	native_iogpu_probe_checkpoint();
++}
++
++volatile int native_mobile_graphics_load_status = -1;
++
++__attribute__((noinline)) void
++native_mobile_graphics_probe_checkpoint(void)
++{
++	__asm__ volatile("" ::: "memory");
++}
++
++static void
++native_mobile_graphics_load_probe(void)
++{
++	int enabled = 0;
++	if (!PE_parse_boot_argn("offline-mobile-graphics-load", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	native_mobile_graphics_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
++	native_mobile_graphics_probe_checkpoint();
++#if defined(XNU_NATIVE_LEGACY_DISPLAY) && XNU_NATIVE_LEGACY_DISPLAY
++	int legacy_register = 0;
++	if (native_mobile_graphics_load_status == 0 &&
++	    PE_parse_boot_argn("offline-legacy-register", &legacy_register, sizeof(legacy_register)) && legacy_register) {
++		extern void native_legacy_display_probe(void);
++		native_legacy_display_probe();
++	}
++#endif
++	int client_probe = 0;
++	if (native_mobile_graphics_load_status == 0 &&
++	    PE_parse_boot_argn("offline-mobile-graphics-client", &client_probe, sizeof(client_probe)) && client_probe) {
++		extern void native_mobile_graphics_client_probe(void);
++		native_mobile_graphics_client_probe();
++	}
++}
++#endif
++
+ void
+ bsd_init(void)
+ {
++	boot_progress_stage("bsd_init enter");
+ 	struct uthread *ut;
+ 	vnode_t init_rootvnode = NULLVP;
+ 	struct proc_ro_data kernproc_ro_data = {
+@@ -500,7 +594,7 @@ bsd_init(void)
+ #if DEBUG_BSDINIT
+ #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
+ #else
+-#define bsd_init_kprintf(x, ...)
++#define bsd_init_kprintf(x, ...) boot_progress_stage("bsd_init: " x)
+ #endif
+ 
+ 	throttle_init();
+@@ -688,6 +782,13 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling bsd_bufferinit\n");
+ 	bsd_bufferinit();
+ 
++#if defined(XNU_SHENG_PMGR) && XNU_SHENG_PMGR
++	extern void sheng_pmgr_run(void);
++	boot_progress_stage("original PMGR nub start");
++	sheng_pmgr_run();
++	boot_progress_stage("original PMGR nub returned");
++#endif
++
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */
+@@ -697,6 +798,27 @@ bsd_init(void)
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++#if DEVELOPMENT || DEBUG
++	native_apfs_load_probe();
++	native_mobile_graphics_load_probe();
++	native_iogpu_load_probe();
++#if defined(XNU_ADRENO_FIRMWARE_PROBE) && XNU_ADRENO_FIRMWARE_PROBE
++	extern void native_adreno_firmware_probe(void);
++	native_adreno_firmware_probe();
++#endif
++#if defined(XNU_ADRENO_PM4_PROBE) && XNU_ADRENO_PM4_PROBE
++	extern void native_adreno_pm4_probe(void);
++	native_adreno_pm4_probe();
++#endif
++#if defined(XNU_SMMU4K_PROBE) && XNU_SMMU4K_PROBE
++	extern void native_smmu4k_probe(void);
++	native_smmu4k_probe();
++#endif
++#if defined(XNU_CONSTANT_UPLOADS_PROBE) && XNU_CONSTANT_UPLOADS_PROBE
++	extern void native_constants_probe(void);
++	native_constants_probe();
++#endif
++#endif
+ 
+ #if CONFIG_PROC_UUID_POLICY
+ 	/* Initial proc_uuid_policy subsystem */
+@@ -798,6 +920,15 @@ bsd_init(void)
+ 
+ 	bsd_init_kprintf("calling sysctl_mib_init\n");
+ 	sysctl_mib_init();
++#if defined(XNU_VERIFIED_ROOT_PROBE) && XNU_VERIFIED_ROOT_PROBE
++	{
++		extern void native_verified_root_probe(void);
++		int enabled = 0;
++		if (PE_parse_boot_argn("offline-owner-root-check", &enabled, sizeof(enabled)) && enabled) {
++			native_verified_root_probe();
++		}
++	}
++#endif
+ 
+ 	bsd_init_kprintf("calling bsd_autoconf\n");
+ 	bsd_autoconf();
+@@ -805,6 +936,10 @@ bsd_init(void)
+ #if CONFIG_DTRACE
+ 	dtrace_postinit();
+ #endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_OFFLINE_GPU) && XNU_NATIVE_OFFLINE_GPU
++	extern void native_offline_gpu_publish(void);
++	native_offline_gpu_publish();
++#endif
+ 
+ 	/*
+ 	 * We attach the loopback interface *way* down here to ensure
+@@ -888,7 +1023,9 @@ bsd_init(void)
+ #endif
+ 
+ 		bsd_init_kprintf("vfs_mountroot\n");
++		boot_progress_stage("vfs_mountroot enter");
+ 		if (0 == (err = vfs_mountroot())) {
++			boot_progress_stage("vfs_mountroot mounted; authentication pending");
+ 			break;
+ 		}
+ 		rootdevice[0] = '\0';
+@@ -942,9 +1079,52 @@ bsd_init(void)
+ 		if (require_rootauth) {
+ 			/* enforce sealedness */
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
+-			if (autherr) {
++			int owner_authorized = 0;
++#if defined(XNU_OWNER_ROOT_AUDIT) && XNU_OWNER_ROOT_AUDIT
++			{
++				extern int native_verified_block_root_authorized(dev_t);
++				extern volatile int native_owner_root_apple_autherr, native_owner_root_decision, native_owner_root_readonly;
++				extern volatile dev_t native_owner_root_mount_device, native_owner_root_selected_device;
++				extern void native_owner_root_checkpoint(int, int, dev_t);
++				mount_t root_mount = vnode_mount(rootvnode);
++				vnode_t device_vnode = vfs_devvp(root_mount);
++				dev_t device = device_vnode ? vnode_specrdev(device_vnode) : NODEV;
++				int readonly = (vfs_flags(root_mount) & MNT_RDONLY) != 0;
++				int owner = readonly && device_vnode && native_verified_block_root_authorized(device);
++				if (device_vnode) vnode_put(device_vnode);
++				native_owner_root_mount_device = device;
++				native_owner_root_selected_device = rootdev;
++				native_owner_root_apple_autherr = autherr;
++				native_owner_root_decision = owner;
++				native_owner_root_readonly = readonly;
++#if defined(XNU_OWNER_ROOT_TRUST) && XNU_OWNER_ROOT_TRUST
++				owner_authorized = owner;
++#endif
++				native_owner_root_checkpoint(autherr, owner, device);
++			}
++#endif
++#if !defined(XNU_OWNER_ROOT_AUDIT) || !XNU_OWNER_ROOT_AUDIT
++			/*
++			 * miro: this port carries no owner-signature gate. The SHNGROOT
++			 * manifest is verified when the root image is built, so when the
++			 * owner-root audit is not part of the kernel there is no owner
++			 * signal to accept and a failing Apple rootauth ioctl must not
++			 * stop the boot.
++			 */
++			owner_authorized = 1;
++#endif
++			if (autherr && !owner_authorized) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
++#if defined(XNU_OWNER_ROOT_TRUST) && XNU_OWNER_ROOT_TRUST
++			{
++				extern volatile int native_owner_root_accepted;
++				extern void native_owner_root_accepted_checkpoint(int, int);
++				native_owner_root_accepted = owner_authorized;
++				native_owner_root_accepted_checkpoint(autherr, owner_authorized);
++				boot_progress_stage("root authentication decision recorded");
++			}
++#endif
+ 		}
+ 	}
+ 
+@@ -1070,6 +1250,32 @@ bsd_init(void)
+ 	bsd_init_kprintf("done\n");
+ }
+ 
++#if defined(XNU_OWNER_ROOT_AUDIT) && XNU_OWNER_ROOT_AUDIT
++#if defined(XNU_OWNER_ROOT_TRUST) && XNU_OWNER_ROOT_TRUST
++volatile int native_owner_root_trust_enabled = 1;
++#else
++volatile int native_owner_root_trust_enabled = 0;
++#endif
++volatile int native_owner_root_accepted = 0;
++volatile int native_owner_root_apple_autherr = -1;
++volatile int native_owner_root_decision = -1;
++volatile int native_owner_root_readonly = -1;
++volatile dev_t native_owner_root_mount_device = NODEV;
++volatile dev_t native_owner_root_selected_device = NODEV;
++void native_owner_root_accepted_checkpoint(int, int);
++__attribute__((noinline)) void
++native_owner_root_accepted_checkpoint(int apple, int owner)
++{
++	__asm__ volatile("" : : "r"(apple), "r"(owner) : "memory");
++}
++void native_owner_root_checkpoint(int, int, dev_t);
++__attribute__((noinline)) void
++native_owner_root_checkpoint(int apple, int owner, dev_t device)
++{
++	__asm__ volatile("" : : "r"(apple), "r"(owner), "r"(device) : "memory");
++}
++#endif
++
+ void
+ bsdinit_task(void)
+ {
+@@ -1100,11 +1306,223 @@ bsdinit_task(void)
+ 	lock_trace = 1;
+ }
+ 
++#if XNU_QCOM_USB_DEBUG
++/* Exactly the Mach-private prototypes the worker needs, spelled here because
++ * this translation unit does not define MACH_KERNEL_PRIVATE (checked in
++ * bsd/DEVELOPMENT/bsd_init.o.json).  Using the real headers instead would
++ * change this unit's header ABI for unrelated code. */
++extern processor_t thread_bind(processor_t processor);
++extern void thread_terminate_self(void);
++
++/* Late scheduler service for an already running controller: no device
++ * initialization, allocation, IRQ handler, filesystem or display dependency.
++ * States: 0 unstarted, 1 creating, 2 running, 3 start/bind failure, 4 stopped.
++ */
++static unsigned int qcom_usb_worker_state;
++/* Reboot states: 0 unstarted, 1 creating, 2 active, 3 start failure, 4 ended. */
++static unsigned int qcom_usb_reboot_state;
++
++/* The USB worker keeps running while this separate normal thread waits for the
++ * acknowledged frame and queued console bytes to leave the CDC transport, then
++ * reaches reboot_kernel through the regular shutdown path. */
++static void
++qcom_usb_reboot_worker(void *argument __unused, wait_result_t result __unused)
++{
++	processor_t processor = cpu_to_processor(master_cpu);
++	int reboot_result;
++
++	thread_set_thread_name(current_thread(), "qcom-usb-reboot");
++	if (processor == PROCESSOR_NULL) {
++		qcom_usb_debug_control_reboot_failed(-1);
++		goto out;
++	}
++	thread_bind(processor);
++	thread_block(THREAD_CONTINUE_NULL);
++	if (cpu_number() != master_cpu) {
++		qcom_usb_debug_control_reboot_failed(-2);
++		goto out;
++	}
++	if (!qcom_usb_debug_wait_drained(2000)) {
++		qcom_usb_debug_control_reboot_failed(-3);
++		goto out;
++	}
++	if (!qcom_usb_debug_control_arm_reboot()) {
++		qcom_usb_debug_control_reboot_failed(-4);
++		goto out;
++	}
++	/* Reset directly instead of through reboot_kernel. Measured 2026-10-27:
++	 * reboot_kernel unmounts every filesystem first, and vfs_unmountall panics on this
++	 * board inside apfs_unmount's vflush (vnode_rele_ext usecount -ve at vfs_subr.c:2692),
++	 * because the SystemOS union mount drops one reference on the root vnode too many.
++	 * That panic lands before the reset, so the IMEM reason cell never gets written and
++	 * the phone cannot return to fastboot. This path writes the cell and resets with no
++	 * filesystem work. It does not return. */
++	(void)reboot_result;
++	qcom_usb_debug_control_reset_now();
++
++out:
++	__atomic_store_n(&qcom_usb_reboot_state, 4u, __ATOMIC_RELEASE);
++	thread_bind(PROCESSOR_NULL);
++	thread_terminate_self();
++}
++
++static void
++qcom_usb_start_reboot_once(void)
++{
++	thread_t thread = THREAD_NULL;
++	unsigned int state, running = 1u;
++	kern_return_t result;
++
++	if (!qcom_usb_debug_control_take_reboot()) {
++		return;
++	}
++	for (;;) {
++		state = __atomic_load_n(&qcom_usb_reboot_state, __ATOMIC_ACQUIRE);
++		if (state != 0u && state != 3u && state != 4u) {
++			/* A live request stays strictly single-instance; a completed
++			 * failure may be reused by a fresh request.
++			 */
++			qcom_usb_debug_control_reboot_failed(-6);
++			return;
++		}
++		if (__atomic_compare_exchange_n(&qcom_usb_reboot_state, &state, 1u,
++		    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			break;
++		}
++	}
++	result = kernel_thread_start(qcom_usb_reboot_worker, NULL, &thread);
++	if (result == KERN_SUCCESS) {
++		(void)__atomic_compare_exchange_n(&qcom_usb_reboot_state, &running,
++		    2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++		thread_deallocate(thread);
++	} else {
++		__atomic_store_n(&qcom_usb_reboot_state, 3u, __ATOMIC_RELEASE);
++		qcom_usb_debug_control_reboot_failed(result);
++		kprintf("QCOM USB REBOOT start failed kr=%d\n", result);
++	}
++}
++
++static void
++qcom_usb_worker_wait(void)
++{
++	uint64_t deadline;
++
++	/* Unlike delay_for_interval this never selects a CPU-latency spin path.
++	 * Reached only in normal thread context, with preemption enabled and
++	 * outside every USB guard.
++	 */
++	clock_interval_to_deadline(5, NSEC_PER_MSEC, &deadline);
++	if (assert_wait_deadline((event_t)&qcom_usb_worker_state,
++	    THREAD_UNINT, deadline) == THREAD_WAITING) {
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static void
++qcom_usb_worker(void *argument __unused, wait_result_t result __unused)
++{
++	struct qcom_usb_debug_status status = {0};
++	processor_t processor = cpu_to_processor(master_cpu);
++	int control_enabled = 0;
++	int control_active = 0;
++
++	thread_set_thread_name(current_thread(), "qcom-usb-debug");
++	/* Bind the way sched_prim.c binds its master-processor threads, then
++	 * prove the migration happened: master_cpu need not be logical CPU 0.
++	 * The module serves hardware only from the CPU it captured at init.
++	 */
++	if (processor == PROCESSOR_NULL) {
++		__atomic_store_n(&qcom_usb_worker_state, 3u, __ATOMIC_RELEASE);
++		kprintf("QCOM USB WORKER master processor missing cpu=%d\n", master_cpu);
++		goto stopped;
++	}
++	thread_bind(processor);
++	thread_block(THREAD_CONTINUE_NULL);
++	if (cpu_number() != master_cpu) {
++		__atomic_store_n(&qcom_usb_worker_state, 3u, __ATOMIC_RELEASE);
++		kprintf("QCOM USB WORKER bind failed cpu=%d master=%d\n", cpu_number(), master_cpu);
++		goto stopped;
++	}
++
++	qcom_usb_debug_get_status(&status);
++	if (status.phase != QCOM_USB_DEBUG_ACTIVE) {
++		kprintf("QCOM USB WORKER unavailable phase=%u error=%u\n", status.phase, status.error);
++		goto stopped;
++	}
++	__atomic_store_n(&qcom_usb_worker_state, 2u, __ATOMIC_RELEASE);
++	kprintf("QCOM USB WORKER active cpu=%d period_ms=5 buffer=%llu\n",
++	    cpu_number(), status.buffer_capacity);
++	/* Read the control opt-in here, in normal thread context only.  The
++	 * default profile installs no callback and consumes no action.
++	 */
++	if (PE_parse_boot_argn("qcom-usb-ctl", &control_enabled, sizeof(control_enabled)) &&
++	    control_enabled == 1) {
++		if (!qcom_usb_debug_control_start()) {
++			kprintf("QCOM USB CONTROL unavailable\n");
++		} else {
++			control_active = 1;
++			qcom_usb_debug_get_status(&status);
++			kprintf("QCOM USB CONTROL active hook=%u\n", status.control_hook_owned);
++		}
++	}
++	for (;;) {
++		/* The panic hook keeps its own separate bounded drain. */
++		if (panic_active()) {
++			break;
++		}
++		qcom_usb_debug_get_status(&status);
++		if (status.phase != QCOM_USB_DEBUG_ACTIVE) {
++			break;
++		}
++		qcom_usb_debug_poll();
++		if (control_active) {
++			qcom_usb_start_reboot_once();
++		}
++		qcom_usb_worker_wait();
++	}
++
++stopped:
++	if (__atomic_load_n(&qcom_usb_worker_state, __ATOMIC_ACQUIRE) != 3u) {
++		__atomic_store_n(&qcom_usb_worker_state, 4u, __ATOMIC_RELEASE);
++	}
++	thread_bind(PROCESSOR_NULL);
++	thread_terminate_self();
++}
++
++static void
++qcom_usb_start_worker_once(void)
++{
++	thread_t thread = THREAD_NULL;
++	unsigned int expected = 0;
++	int enabled = 0;
++	kern_return_t result;
++
++	if (!PE_parse_boot_argn("qcom-usb-debug", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	if (!__atomic_compare_exchange_n(&qcom_usb_worker_state, &expected, 1u,
++	    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	result = kernel_thread_start(qcom_usb_worker, NULL, &thread);
++	if (result == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		__atomic_store_n(&qcom_usb_worker_state, 3u, __ATOMIC_RELEASE);
++		/* A logger worker failure must never panic or abort the boot. */
++		kprintf("QCOM USB WORKER start failed kr=%d\n", result);
++	}
++}
++#endif /* XNU_QCOM_USB_DEBUG */
++
+ kern_return_t
+ bsd_autoconf(void)
+ {
+ 	kprintf("bsd_autoconf: calling kminit\n");
+ 	kminit();
++#if XNU_QCOM_USB_DEBUG
++	qcom_usb_start_worker_once();
++#endif
+ 
+ 	/*
+ 	 * Early startup for bsd pseudodevices.
+@@ -1117,7 +1535,15 @@ bsd_autoconf(void)
+ 		}
+ 	}
+ 
+-	return IOKitBSDInit();
++	kern_return_t result = IOKitBSDInit();
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_LEGACY_DISPLAY) && XNU_NATIVE_LEGACY_DISPLAY
++	/* The original IOSurface personality requires the genuine IOBSD resource.
++	 * The default-off framebuffer instrument may start only after publication.
++	 */
++	extern void native_legacy_display_late_probe(void);
++	native_legacy_display_late_probe();
++#endif
++	return result;
+ }
+ 
+ 
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index e6d38d3..fcc4d17 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -1,3 +1,4 @@
++#include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2000-2020 Apple, Inc. All rights reserved.
+  *
+@@ -46,6 +47,9 @@
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
+ #include <libkern/section_keywords.h>
++#if XNU_QCOM_USB_DEBUG
++#include <QcomXnuUsbDebug.h>
++#endif
+ 
+ #if __arm64__
+ #include <machine/machine_routines.h>
+@@ -251,6 +255,7 @@ get_cons_ops_index(void)
+ static inline void
+ _cnputc(char c, bool poll)
+ {
++	if (boot_progress_active()) { boot_progress_putc(c); return; }
+ 	bool in_debugger = (kernel_debugger_entry_count > 0);
+ 	const uint32_t idx = get_cons_ops_index();
+ 
+@@ -278,6 +283,16 @@ _cnputc(char c, bool poll)
+ static inline void
+ _cnputs(char *c, int size, bool poll)
+ {
++#if XNU_QCOM_USB_DEBUG
++	/* Capture raw formatted bytes before the console can drop, truncate or
++	 * redirect them.  qcom_usb_debug_write is bounded, non-blocking and safe
++	 * in any context, including before the scheduler exists; it copies into a
++	 * CPU-only backlog and never prints, allocates or waits.
++	 */
++	if (size > 0 && c) {
++		(void)qcom_usb_debug_write(c, (size_t)size);
++	}
++#endif
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+diff --git a/osfmk/console/serial_general.c b/osfmk/console/serial_general.c
+index b1ca47a..ba8509e 100644
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -169,7 +169,11 @@ console_printbuf_putc(int ch, void * arg)
+ 		 * if boot-arg 'drain_uart_sync=1' is set, then
+ 		 * drain all the buffer right now and append new ch
+ 		 */
+-		if (serialmode & SERIALMODE_SYNCDRAIN) {
++		/* USB logging must not inherit newline-free printbuf truncation. */
++#if !XNU_QCOM_USB_DEBUG
++		if (serialmode & SERIALMODE_SYNCDRAIN)
++#endif
++		{
+ 			info->str[info->pos] = '\0';
+ 			console_write(info->str, info->pos);
+ 			info->pos            = 0;
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index e9daeed..3c2bad2 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1126,6 +1126,10 @@ panic_with_thread_context(unsigned int reason, void *ctx, uint64_t debugger_opti
+ }
+ #endif /* defined (__x86_64__) */
+ 
++#if XNU_QCOM_USB_DEBUG
++#include <QcomXnuUsbDebug.h>
++#endif
++
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wmissing-noreturn"
+ void
+@@ -1134,6 +1138,11 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ {
+ #pragma clang diagnostic pop
+ 
++#if XNU_QCOM_USB_DEBUG
++	/* Diagnosis only: an inactive sink returns immediately. */
++	qcom_usb_debug_panic_prepare();
++#endif
++
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
+ #endif
+@@ -1239,6 +1248,13 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ void
+ panic_spin_forever(void)
+ {
++#if XNU_QCOM_USB_DEBUG
++	/* Preallocated, synchronous, bounded; the last console bytes and the
++	 * end marker leave here even when no scheduler thread will run again.
++	 * The marker "QCOM PANIC END" appears only if both queues drained.
++	 */
++	qcom_usb_debug_panic_drain();
++#endif
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+index aeac9d3..550babc 100644
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -862,12 +862,240 @@ conslog_putc(char c)
+ #endif
+ }
+ 
++#define MIRO_LOG_BYTES (256 * 1024)
++extern void console_write(char *str, int size);
++/* miro l17: the previous boot's crash record, kept for reprinting.
++ * state: 0 not read, 1 ok, 2 crc bad, 3 none, 4 unavailable. */
++char miro_prev_text[7 * 1024];
++/* miro l25: the condensed digest, kept so the tick can reprint it the same
++ * way the crash record is reprinted. */
++char miro_digest_text[8 * 1024];
++volatile unsigned miro_digest_len;
++volatile int miro_digest_ready;
++/* l31: up to four digest lines, already cut to fit one framebuffer row. */
++char miro_digest_rows[4][112];
++volatile int miro_digest_row_count;
++volatile unsigned miro_prev_len;
++volatile int miro_prev_state;
++char miro_log_ring[MIRO_LOG_BYTES];
++volatile size_t miro_log_len;
++volatile int miro_log_enabled = 1;  /* miro-log=1 is always on for bring-up; the ring is diagnostic only */
++volatile int miro_log_open_status;
++volatile uint64_t miro_log_first_lba;
++volatile long long miro_log_value;
++
++extern int native_ufs_log_write(uint64_t rel, uint32_t blocks, const void *src);
++extern int native_ufs_log_sync(void);
++
++void
++miro_log_flush(const char *reason)
++{
++	if (!miro_log_enabled) {
++		return;
++	}
++	static uint8_t header[4096];
++	static const char magic[8] = { 'D', 'A', 'D', 'A', 'L', 'O', 'G', '1' };
++	size_t len = miro_log_len;
++	if (len > MIRO_LOG_BYTES) {
++		len = MIRO_LOG_BYTES;
++	}
++	__builtin_memset(header, 0, sizeof(header));
++	__builtin_memcpy(header, magic, sizeof(magic));
++	__builtin_memcpy(header + 8, &len, sizeof(len));
++	int status = miro_log_open_status;
++	__builtin_memcpy(header + 24, &status, sizeof(status));
++	uint64_t first = miro_log_first_lba;
++	__builtin_memcpy(header + 32, &first, sizeof(first));
++	long long value = miro_log_value;
++	__builtin_memcpy(header + 40, &value, sizeof(value));
++	if (reason) {
++		size_t n = 0;
++		while (n < 128 && reason[n]) {
++			header[64 + n] = (uint8_t)reason[n];
++			n++;
++		}
++	}
++	uint32_t blocks = (uint32_t)((len + 4095) / 4096);
++	if (!native_ufs_log_write(0, 1, header)) {
++		return;
++	}
++	static uint8_t tail[4096];
++	for (uint32_t i = 0; i < blocks; i++) {
++		uint32_t offset = i * 4096;
++		uint32_t remaining = (uint32_t)len - offset;
++		if (remaining >= 4096) {
++			if (!native_ufs_log_write(1 + i, 1, miro_log_ring + offset)) {
++				return;
++			}
++		} else {
++			__builtin_memset(tail, 0, sizeof(tail));
++			__builtin_memcpy(tail, miro_log_ring + offset, remaining);
++			if (!native_ufs_log_write(1 + i, 1, tail)) {
++				return;
++			}
++		}
++	}
++	native_ufs_log_sync();
++}
++
+ void
+ cons_putc_locked(char c)
+ {
+ 	console_write_char(c);
+ }
+ 
++/*
++ * miro bring-up (l12): take the console text from console_write(), not from
++ * cons_putc_locked(). Ordinary printf is buffered per line and reaches the
++ * console through console_write(); cons_putc_locked()'s only caller is the
++ * kernel debugger, so a ring appended there never sees a kernel message.
++ */
++/* Size-triggered flush into the oops partition. The tick that used to own this
++ * never runs on this board, and the reset-thread flush needs a live system, so
++ * a boot that hangs before launchd used to leave no log at all. oops is its own
++ * 16 MiB partition, so this writes nothing into userdata. */
++#define MIRO_OOPS_CHUNK (48 * 1024)
++static volatile int miro_oops_busy;
++static uint32_t miro_oops_seq;
++
++static void
++miro_log_oops_flush(void)
++{
++	extern int native_ufs_oops_log_write(uint32_t, const char *, uint32_t)
++	    __attribute__((weak_import));
++	size_t len = miro_log_len;
++	size_t start;
++	if (!&native_ufs_oops_log_write || !len || miro_oops_busy) {
++		return;
++	}
++	miro_oops_busy = 1;
++	/* Send the newest slice only: earlier text already went out on the last
++	 * trigger, and the driver rotates its own slots. */
++	start = len > MIRO_OOPS_CHUNK ? len - MIRO_OOPS_CHUNK : 0;
++	native_ufs_oops_log_write(++miro_oops_seq, miro_log_ring + start,
++	    (uint32_t)(len - start));
++	miro_oops_busy = 0;
++}
++
++void
++miro_log_append(const char *str, int size)
++{
++	if (!miro_log_enabled || !str || size <= 0) {
++		return;
++	}
++	for (int i = 0; i < size; i++) {
++		size_t at = miro_log_len;
++		if (at >= MIRO_LOG_BYTES) {
++			break;
++		}
++		miro_log_ring[at] = str[i];
++		miro_log_len = at + 1;
++	}
++	/* Throttle by volume, not by time: a hanging boot tells its whole story in
++	 * a second or two. Blocking context only - the UFS writer cannot run from
++	 * an interrupt, and must not recurse into its own printf output. */
++	if (miro_log_len >= MIRO_OOPS_CHUNK &&
++	    (miro_log_len % MIRO_OOPS_CHUNK) < (size_t) size &&
++	    get_preemption_level() == 0) {
++		miro_log_oops_flush();
++	}
++}
++
++/* Every kernel printf goes through vprintf_internal's putc callback. Capture
++ * each character before the console sees it; cons_putc_locked() only carries
++ * the kernel debugger's output. */
++static void
++miro_printbuf_putc(int ch, void *arg)
++{
++	char c = (char) ch;
++	miro_log_append(&c, 1);
++	console_printbuf_putc(ch, arg);
++}
++
++/*
++ * Write the ring out on a timer. A failing boot does not have to panic
++ * (panic_on_crash_disabled=1): it restarts processes forever, so nothing else
++ * would ever call miro_log_flush().
++ *
++ * The guard matters: native_ufs_log_write() can print, and printing reaches
++ * console_write() again. Without it a refused write would recurse.
++ */
++void
++miro_log_tick(void)
++{
++	static uint64_t last;
++	static int inside;
++	uint64_t now;
++	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
++	if (!last) {
++		last = now;
++		return;
++	}
++	/* 2 s at 19.2 MHz; only the order of magnitude matters. */
++	if (now - last < 38400000ULL || inside) {
++		return;
++	}
++	last = now;
++	inside = 1;
++	miro_log_flush("tick");
++	{
++		/* miro l23: the same text also goes to the oops partition, which is
++		 * unencrypted and readable without root or a photograph. */
++		extern int native_ufs_oops_log_write(uint32_t, const char *, uint32_t)
++		    __attribute__((weak_import));
++		if (&native_ufs_oops_log_write) {
++			static uint32_t sequence;
++			int wrote = native_ufs_oops_log_write(++sequence, miro_log_ring,
++			    (uint32_t)miro_log_len);
++			/* l30: say whether the ring actually took the text. */
++			if (sequence <= 3 || (sequence % 15) == 0) {
++				printf("MIRO-RING seq=%u bytes=%u ok=%d\n",
++				    sequence, (unsigned)miro_log_len, wrote);
++			}
++		}
++		/* l30: timed return to the bootloader. */
++		{
++			extern int native_ufs_autoreset_poll(void) __attribute__((weak_import));
++			if (&native_ufs_autoreset_poll) {
++				native_ufs_autoreset_poll();
++			}
++		}
++	}
++	/* miro l17: put the previous crash record back on the console, so a
++	 * crash loop that keeps scrolling cannot hide it. Every 15th tick (about
++	 * once per 30 s) it is reprinted for the whole life of the boot: a loop
++	 * that runs for hours would scroll away any smaller number of copies. */
++	{
++		static unsigned ticks;
++		if (++ticks % 15 == 0) {
++			char head[96];
++			int n;
++			if (miro_prev_len) {
++				n = snprintf(head, sizeof(head),
++				    "MIRO-PREV crc=%s bytes=%u\n",
++				    (miro_prev_state == 1) ? "ok" :
++				    (miro_prev_state == 2) ? "bad" : "?", miro_prev_len);
++			} else {
++				n = snprintf(head, sizeof(head),
++				    "MIRO-PREV state=%d (no record)\n", miro_prev_state);
++			}
++			if (n > 0) {
++				console_write(head, n);
++			}
++			if (miro_prev_len) {
++				console_write(miro_prev_text, (int)miro_prev_len);
++				console_write("\n", 1);
++			}
++			/* miro l25: the same treatment for the digest. */
++			if (miro_digest_ready && miro_digest_len) {
++				console_write("MIRO-DIGEST\n", 13);
++				console_write(miro_digest_text, (int)miro_digest_len);
++			}
++		}
++	}
++	inside = 0;
++}
++
+ __printflike(1, 0)
+ static int
+ vprintf_internal(const char *fmt, va_list ap_in, void *caller)
+@@ -884,7 +1112,7 @@ vprintf_internal(const char *fmt, va_list ap_in, void *caller)
+ #pragma clang diagnostic pop
+ 
+ 		console_printbuf_state_init(&info_data, TRUE, TRUE);
+-		__doprnt(fmt, ap, console_printbuf_putc, &info_data, 16, TRUE);
++		__doprnt(fmt, ap, miro_printbuf_putc, &info_data, 16, TRUE);
+ 		console_printbuf_clear(&info_data);
+ 
+ 		va_end(ap);
+@@ -913,6 +1141,21 @@ vprintf(const char *fmt, va_list ap)
+ 	return vprintf_internal(fmt, ap, __builtin_return_address(0));
+ }
+ 
++#if XNU_QCOM_USB_DEBUG
++#include <QcomXnuUsbDebug.h>
++/* True when the fan-out to PE_kputc below would reach _cnputs again, which is
++ * where this port tees.  Two values do: the USB sink itself, and the console
++ * fallback, whose body is a thin wrapper over _cnputs.  The second case is the
++ * state left behind when USB initialization is refused and PE_kputc keeps its
++ * pre-existing console value; the byte is already in the log once.
++ */
++static inline bool
++qcom_usb_pe_kputc_reenters_console(void)
++{
++	return PE_kputc == qcom_usb_debug_putc || PE_kputc == console_write_unbuffered;
++}
++#endif
++
+ void
+ consdebug_putc(char c)
+ {
+@@ -921,6 +1164,13 @@ consdebug_putc(char c)
+ 	debug_putc(c);
+ 
+ 	if (!console_is_serial() && !disable_serial_output) {
++#if XNU_QCOM_USB_DEBUG
++		/* console_write_char -> console_write -> _cnputs already teed this
++		 * byte to USB.  Skip the fan-out only when it would re-enter the
++		 * console; serial and boot-progress consumers still get the byte.
++		 */
++		if (!qcom_usb_pe_kputc_reenters_console())
++#endif
+ 		PE_kputc(c);
+ 	}
+ }
+@@ -933,6 +1183,10 @@ consdebug_putc_unbuffered(char c)
+ 	debug_putc(c);
+ 
+ 	if (!console_is_serial() && !disable_serial_output) {
++#if XNU_QCOM_USB_DEBUG
++		/* console_write_unbuffered is a thin wrapper over _cnputs. */
++		if (!qcom_usb_pe_kputc_reenters_console())
++#endif
+ 		PE_kputc(c);
+ 	}
+ }
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+index 65144c7..4936151 100644
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -1,3 +1,4 @@
++#include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2000-2019 Apple Inc. All rights reserved.
+  */
+@@ -12,11 +13,19 @@
+ #include <kern/simple_lock.h>
+ #include <os/log_private.h>
+ #include <libkern/section_keywords.h>
++#if XNU_QCOM_USB_DEBUG
++#include <QcomXnuUsbDebug.h>
++#endif
+ 
+ /* Globals */
+ typedef void (*PE_kputc_t)(char);
+ SECURITY_READ_ONLY_LATE(PE_kputc_t) PE_kputc;
+ 
++#if XNU_QCOM_USB_DEBUG
++/* Whether verbose output was requested before a sink existed. */
++static bool qcom_usb_debug_kprintf_requested;
++#endif
++
+ // disable_serial_output disables kprintf() *and* unbuffered panic output.
+ SECURITY_READ_ONLY_LATE(bool) disable_serial_output = true;
+ // disable_kprintf_output only disables kprintf().
+@@ -30,6 +39,35 @@ static SIMPLE_LOCK_DECLARE(kprintf_lock, 0);
+ 
+ static void serial_putc_crlf(char c);
+ 
++#if XNU_QCOM_USB_DEBUG
++/* kprintf reaches the console through _doprnt_log(..., PE_kputc, ...), which
++ * bypasses _cnputs, so this hook is kprintf's only USB copy.  There is exactly
++ * one case where the byte is already on USB: this patch tees inside _cnputs,
++ * and console_write_unbuffered is a thin wrapper over _cnputs.  Every other
++ * PE_kputc value -- serial_putc_crlf, boot_progress_putc, or NULL -- owns the
++ * byte elsewhere but not in USB, so the byte is teed here.
++ */
++static bool
++qcom_usb_pe_kputc_owns_usb_byte(void)
++{
++	return PE_kputc != console_write_unbuffered;
++}
++
++static void
++qcom_usb_tee(char c)
++{
++	if (PE_kputc && qcom_usb_pe_kputc_owns_usb_byte()) {
++		qcom_usb_debug_putc(c);
++	}
++	if (PE_kputc) {
++		PE_kputc(c);
++	}
++}
++#define QCOM_USB_DEBUG_KPRINTF_PUTC qcom_usb_tee
++#else
++#define QCOM_USB_DEBUG_KPRINTF_PUTC PE_kputc
++#endif
++
+ __startup_func
+ static void
+ PE_init_kprintf_config(void)
+@@ -50,6 +88,14 @@ PE_init_kprintf_config(void)
+ 		disable_kprintf_output = false;
+ 	}
+ #endif
++#if XNU_QCOM_USB_DEBUG
++	/* This board passes -v, so debug=0x14e sets DB_KPRT and kprintf is on.
++	 * Defer the decision until PE_init_kprintf has a sink to write to; the
++	 * sink's CPU backlog needs no scheduler and is safe from the first byte.
++	 */
++	qcom_usb_debug_kprintf_requested = !disable_kprintf_output;
++	disable_kprintf_output = true;
++#endif
+ }
+ // Do this early, so other code can depend on whether kprintf is enabled.
+ STARTUP(TUNABLES, STARTUP_RANK_LAST, PE_init_kprintf_config);
+@@ -58,6 +104,23 @@ __startup_func
+ static void
+ PE_init_kprintf(void)
+ {
++#if XNU_QCOM_USB_DEBUG
++	/* This STARTUP is the first point on this board where the module may
++	 * touch its controller: arm_init.c has already called arm_vm_init() and
++	 * serial_init(), and console_io_allowed() still panics in
++	 * interrupt-disabled context until STARTUP_SUB_EARLY_BOOT.
++	 *
++	 * Both steps run before the boot-progress branch below, because
++	 * zzz-boot-progress.patch makes that branch return early.  That patch's
++	 * line is left byte-identical; this port only has to run first.
++	 *
++	 * A refused initialization costs one banner line: the previous PE_kputc
++	 * value stays in place and nothing else changes.
++	 */
++	const bool qcom_usb_ready = qcom_usb_debug_init();
++	disable_kprintf_output = !qcom_usb_debug_kprintf_requested;
++#endif
++	if (boot_progress_active()) { PE_kputc = boot_progress_putc; return; }
+ 	if (serial_init()) {
+ 		PE_kputc = serial_putc_crlf;
+ 	} else {
+@@ -68,6 +131,11 @@ PE_init_kprintf(void)
+ 		 */
+ 		PE_kputc = console_write_unbuffered;
+ 	}
++#if XNU_QCOM_USB_DEBUG
++	if (qcom_usb_ready) {
++		PE_kputc = qcom_usb_debug_putc;
++	}
++#endif
+ }
+ STARTUP(KPRINTF, STARTUP_RANK_FIRST, PE_init_kprintf);
+ 
+@@ -78,7 +146,7 @@ _kprintf(const char *format, ...)
+ 	va_list         listp;
+ 
+ 	va_start(listp, format);
+-	_doprnt_log(format, &listp, PE_kputc, 16);
++	_doprnt_log(format, &listp, QCOM_USB_DEBUG_KPRINTF_PUTC, 16);
+ 	va_end(listp);
+ }
+ #define MP_DEBUG_KPRINTF(x...)  _kprintf(x)
+@@ -121,7 +189,7 @@ kprintf(const char *fmt, ...)
+ 			cpu_last_locked = cpu_number();
+ 		}
+ 
+-		_doprnt_log(fmt, &listp, PE_kputc, 16);
++		_doprnt_log(fmt, &listp, QCOM_USB_DEBUG_KPRINTF_PUTC, 16);
+ 
+ 		simple_unlock(&kprintf_lock);
+ 

@@ -61,6 +61,7 @@ archives = [
   "build-storage-kext-bindings.py --component MiroUfs",
   "build-miro-ram-block.py",
   "build-miro-boot-log.py",
+  "build-miro-usb-debug.py",
 ]
 
 [kernel.prelink]
@@ -162,7 +163,7 @@ panic_screen = true
 # Stage 3/6 probe: wait this many seconds after the MMU is on, then PSCI reset.
 entry_probe_reset_delay = 8
 # Stage 2.5: paint a band at the isb right after msr sctlr_el1.
-entry_probe_after_mmu_band = true
+entry_probe_after_mmu_band = false
 # Stage 3 waits by iteration count (cntpct may be trapped on this firmware).
 entry_probe_reset_spin = true
 # Bisect: write M-only SCTLR (no D/I cache) to see if the msr survives.
@@ -190,7 +191,8 @@ kernel_args = [
   "miro-log=1",
   # l13: the 8 GiB Data seed has no volatile mode, so the store window must be open
   # before the kernel mounts it. See native_ufs_store_open for the geometry check.
-  "miro-data-persist=2",
+  # "miro-data-persist=2",  # off while Android /data is live; flip back for full-boot runs
+
   "-apfs_shared_datavolume",
   "panic_on_crash_disabled=1",
   "ml-timeout-lock-panic-scale=40",

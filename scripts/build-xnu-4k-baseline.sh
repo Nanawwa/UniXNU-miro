@@ -767,6 +767,18 @@ PY_BINDINGS
     KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES -Wl,-force_load,$MIRO_BOOT_LOG_ARCHIVE"
     KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $MIRO_BOOT_LOG_ARCHIVE"
   fi
+# The QcomXnuUsbDebug archive (build/miro-usb-debug) weak-imports two optional
+# sinks this board does not define yet (boot progress is off; the IMEM reset
+# path is a later stage). The board's cctools-port static linker refuses
+# undefined weak imports, so the archive itself carries weak fallback
+# definitions (package/QcomUsbDebugStubs.c); a later stage defines the real
+# paths strongly and wins over the fallbacks.
+if [ "${XNU_QCOM_USB_DEBUG:-0}" = 1 ]; then
+  USB_DEBUG_ARCHIVE=$ROOT/build/miro-usb-debug/libQcomXnuUsbDebug.a
+  test -f "$USB_DEBUG_ARCHIVE"
+  KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES -Wl,-force_load,$USB_DEBUG_ARCHIVE"
+  KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $USB_DEBUG_ARCHIVE"
+fi
   EXTRA_MAKE_ARGS+=("LD_KERNEL_ARCHIVES=$KERNEL_EXTRA_ARCHIVES")
   EXTRA_MAKE_ARGS+=("XNU_EXTERNAL_KERNEL_ARCHIVES=$KERNEL_ARCHIVE_DEPENDENCIES")
 fi
@@ -808,6 +820,15 @@ if not stamp.exists() or stamp.read_text() != identity:
     stamp.write_text(identity)
 PY
 EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"
+# XNU_QCOM_USB_DEBUG is both the C macro the console wiring (pe_kprintf.c,
+# serial_console.c, bsd_init.c, ...) compiles under and the switch that force-loads
+# the QcomXnuUsbDebug archive above; keep the two values identical. The kernel
+# units include <QcomXnuUsbDebug.h> from the module's include/ directory.
+if [ "${XNU_QCOM_USB_DEBUG:-0}" = 1 ]; then
+  QCOM_USB_DEBUG_REF=${XNU_QCOM_USB_DEBUG_REF:-/root/k80pro-port/qcomusb-ref}
+  test -f "$QCOM_USB_DEBUG_REF/include/QcomXnuUsbDebug.h"
+  EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_QCOM_USB_DEBUG=1 -I$QCOM_USB_DEBUG_REF/include"
+fi
 make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iphoneos}" ARCH_CONFIGS=ARM64 \
   MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
   ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64 LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \

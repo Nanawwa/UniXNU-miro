@@ -6,3 +6,4 @@
 04-ufs-console-log.patch
 05-launchd-job-policy.patch
 06-crash-registers.patch
+07-usb-debug-console.patch

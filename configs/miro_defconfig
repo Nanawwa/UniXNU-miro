@@ -67,6 +67,12 @@ CONFIG_XNU_DT_PANIC_REGION=y
 # volume as authorized (no signature policy). The UUID is the SystemOS APFS volume UUID of 21H461.
 CONFIG_XNU_NATIVE_RAM_BLOCK=y
 CONFIG_XNU_MIRO_BOOT_LOG=y
+# USB debug console (Stage 2): tees console bytes to the DWC3 CDC-NCM device and
+# starts the control/worker thread from bsd_init. CONFIG_XNU_QCOM_USB_DEBUG maps to
+# the XNU_QCOM_USB_DEBUG C macro (patches/xnu/07-usb-debug-console.patch) and the
+# same value drives the -force_load of build/miro-usb-debug/libQcomXnuUsbDebug.a in
+# scripts/build-xnu-4k-baseline.sh.
+# CONFIG_XNU_QCOM_USB_DEBUG=y  # off until the QUD patch applies
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="6DCCF70A-6FD6-403E-ACED-95313CD7CBB8"
