@@ -173,3 +173,18 @@ x0=0x1（只开 M 位）、x1=默认 0x3454593d：
 
 每次开机后判据：色带 3 条=fault 在 msr 前/中；4 条=活过了 isb；
 再结合 stage6 空转 8 秒是否复位判断 PSCI 有效性。
+
+
+## 实验记录：首次完整用户态（2026-11-08，boot-log.img sha 1239062a）
+
+ 后 XNU 走完整启动：UFS 三卷挂载、launchd 全套
+boot task、amfid/MobileGestalt/tccd 活跃，autoreset 180 s 截断。
+oops-auto-r1.txt（21.9 KiB）是第一份完整内核日志。
+
+新卡点：launchd pid 6 signal 1 死循环（每轮 D| 嵌套一次），伴随两条
+preboot 缺失链（BindFS firmware lookup err2；disk3 无 role 0x10 卷）。
+修复方向是 Pong 的 preboot 方案：把 SystemOS 卷挂到 /private/preboot。
+
+取证闭环：fastboot boot → autoreset → adb reboot bootloader → auto.sh 1
+拉日志。实时 USB 通道（QcomXnuUsbDebug）暂缓——oops 环已覆盖当前需求；
+Stage 0 探针已编入但 probe: none，STARTUP 注册未触发，待查。
