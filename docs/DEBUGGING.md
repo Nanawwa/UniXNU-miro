@@ -130,3 +130,46 @@ fastboot boot out/boot-miro-v32/boot.img
 2. **pstore ramoops**（`0xa3500000`，4 MiB）：panic 文本，warm reset 后仍在。reader 一启动就能读，但 **reader 自己的 console 会覆盖它**，所以要在 reader 启动后立刻读。
 3. **屏幕**：固件菜单、`RDH:` 状态行、`boot-progress` 条、panic screen。任何 UEFI/内核早期问题只能靠它。
 4. **netconsole**：内核起来但 UFS 还没起来时的唯一通道。
+
+## 坑 7：借道原版控制流前先解码它（b.ne 自旋陷阱，2026-11-08）
+
+SCTLR 二分实验的第一版设计：只改 x0 链、保留 x1=默认值，指望
+ 在值不同时"落到下一条指令"。实机 4 色带后整机锁死、USB 全灭。
+
+真相： 的  编码是 （imm19=0，**跳转目标=它自己**）。
+这是 XNU 原版代码的刻意的死循环陷阱（校验不过就自旋），探针从没碰过它。
+"设计文档里 b.ne +4"是我的想象——设计任何"借原版分支改道"的方案前，
+必须先用解码器确认该指令的真实目标。
+
+**正确做法**（ 已重写）：把 x0/x1 两条 MOV64 链
+写成同一个二分值。cmp 恒等 → b.ne 永不触发 → 内核带着二分值继续跑。
+注意两条链的寄存器域不同（x0 链 rd=0，x1 链 rd=1，尾字节 0xA0/0xA1），
+patch 时必须保留各自的 rd。
+
+## 实验记录：MMU 卡点证据链（2026-11-08，boot-monly.img sha dec509f1）
+
+一次开机埋三个探针（stage2 分支、stage5 isb 色带、stage6 空转复位），
+x0=0x1（只开 M 位）、x1=默认 0x3454593d：
+
+- **实机拍到 4 条色带**（绿→蓝→品红→黄）：绿=Entry、蓝=stage1、品红=stage2、
+  **黄=stage5（msr 之后的 isb）**。
+- 结论 1：`msr SCTLR_EL1, x0`（M-only）**执行成功**，MMU 开启后取指、cave5、
+  返回主流程全部正常——bootstrap 页表映射正确。
+- 结论 2：cmp(0x1 ≠ 0x3454593d) → b.ne 自旋 → 锁死。符合预期，同时证明
+  **黄带之后的执行路径清晰可见**。
+- 与旧证据（默认值只有 3 条带、40-70s 不复位）合并：**fault 只发生在
+  默认值（含 C/I/DZE 等位）的 msr 之后**。嫌疑位：C（D-cache）、I（I-cache）、
+  DZE，或固件对某些 SCTLR 位的 trap（marble 有 CNTP_CTL_EL0 先例）。
+
+### 下一步二分（set-sctlr-value.py 双链版）
+
+| 值 | 位集合 | 目的 |
+| --- | --- | --- |
+| `0x3454593c` | 去掉 M | 对照：应当 3 条带（黄不出现） |
+| `0x34545939` | 去 C | D-cache 是否元凶 |
+| `0x34545925` | 去 I | I-cache 是否元凶 |
+| `0x3454583d` | 去 DZE | DC ZVA 是否被 trap |
+| `0x3054593d` | 去 RESERVED(28/29) | 位 28/29 在 ARMv9 是保留位，写入可能 UNDEF |
+
+每次开机后判据：色带 3 条=fault 在 msr 前/中；4 条=活过了 isb；
+再结合 stage6 空转 8 秒是否复位判断 PSCI 有效性。
