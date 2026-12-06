@@ -5,6 +5,7 @@
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <kern/simple_lock.h>
+#include <vm/vm_map.h>
 #include <machine/machine_routines.h>
 #include <arm/thread.h>
 #include <string.h>
@@ -83,9 +84,15 @@ static int capture(proc_t p,void *arg) {
   }
   thread_unlock(thread);ml_set_interrupts_enabled(irq);
  }
- unsigned total=(unsigned)task->thread_count,slide=task->task_shared_region_slide;task_unlock(task);
- snprintf(capture_rows[index],120,"%.15s p%d n%u r%u w%u b%u t%u s%x/%d W%llx C%llx U%llx +%x",
-  name,proc_pid(p),total,running,waiting,busy,sampled,state,priority,wait,continuation,userPC,slide);
+ unsigned total=(unsigned)task->thread_count,slide=task->task_shared_region_slide;
+ /* The lowest mapped address of the task: for a userspace binary that is the
+  * first mapped segment (__TEXT) at its slid address, so map_base - vmaddr
+  * (__TEXT = 0x100000000) IS the ASLR slide. The census userPC is the stale
+  * upcb PC of a running thread, which only becomes symbolizable with it. */
+ uint64_t map_base=(uint64_t)vm_map_min(task->map);
+ task_unlock(task);
+ snprintf(capture_rows[index],120,"%.15s p%d n%u r%u w%u b%u t%u s%x/%d W%llx C%llx U%llx +%x M%llx",
+  name,proc_pid(p),total,running,waiting,busy,sampled,state,priority,wait,continuation,userPC,slide,map_base);
  if(trace_slot[index] && boot_ui_trace_task)boot_ui_trace_task(task,index,proc_pid(p),name,slide);
  capture_seen=capture_seen+1;return PROC_RETURNED;
 }

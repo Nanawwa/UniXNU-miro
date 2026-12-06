@@ -2,7 +2,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 index e0bb7ff..1a927b0 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2204,6 +2204,34 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+@@ -2204,6 +2204,35 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
  		subcode = ut->uu_subcode;
  		etype = ut->uu_exception;
  
@@ -13,7 +13,8 @@ index e0bb7ff..1a927b0 100644
 +			static struct { char name[24]; int count; } logged[4];
 +			const char *nm = p->p_comm;
 +			if (strncmp(nm, "SpringBoard", 11) == 0 ||
-+			    strncmp(nm, "PerfPowerService", 16) == 0) {
++			    strncmp(nm, "PerfPowerService", 16) == 0 ||
++			    strncmp(nm, "launchd", 7) == 0) {
 +				int slot = -1;
 +				for (int i = 0; i < 4; i++) {
 +					if (logged[i].name[0] == 0 || strncmp(logged[i].name, nm, 23) == 0) {

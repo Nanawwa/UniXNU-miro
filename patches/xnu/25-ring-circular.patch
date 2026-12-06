@@ -1,0 +1,95 @@
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -884,6 +884,41 @@
+ volatile uint64_t miro_log_first_lba;
+ volatile long long miro_log_value;
+ 
++/*
++ * The ring used to stop taking bytes at MIRO_LOG_BYTES and drop every later
++ * message, so a verbose boot (which passes that mark long before exec) lost
++ * exactly the interesting tail: dyld, launchd and the shared-region path.
++ * miro_log_len is a monotonic total and the bytes wrap, so the ring always
++ * holds the most recent MIRO_LOG_BYTES of console output.
++ */
++static void
++miro_log_read(void *dst, size_t absolute_offset, size_t count)
++{
++	char *out = (char *)dst;
++	size_t begin = absolute_offset % MIRO_LOG_BYTES;
++	if (begin + count <= MIRO_LOG_BYTES) {
++		__builtin_memcpy(out, miro_log_ring + begin, count);
++	} else {
++		size_t first = MIRO_LOG_BYTES - begin;
++		__builtin_memcpy(out, miro_log_ring + begin, first);
++		__builtin_memcpy(out + first, miro_log_ring, count - first);
++	}
++}
++
++/* Copy the newest text in order. Returns the number of bytes written to dst. */
++size_t
++miro_log_copy(char *dst, size_t dstmax)
++{
++	size_t total = miro_log_len;
++	size_t available = total > MIRO_LOG_BYTES ? MIRO_LOG_BYTES : total;
++	size_t count = available < dstmax ? available : dstmax;
++	if (!dst || !count) {
++		return 0;
++	}
++	miro_log_read(dst, total - count, count);
++	return count;
++}
++
+ extern int native_ufs_log_write(uint64_t rel, uint32_t blocks, const void *src);
+ extern int native_ufs_log_sync(void);
+ 
+@@ -895,10 +930,9 @@
+ 	}
+ 	static uint8_t header[4096];
+ 	static const char magic[8] = { 'D', 'A', 'D', 'A', 'L', 'O', 'G', '1' };
+-	size_t len = miro_log_len;
+-	if (len > MIRO_LOG_BYTES) {
+-		len = MIRO_LOG_BYTES;
+-	}
++	size_t total = miro_log_len;
++	size_t len = total > MIRO_LOG_BYTES ? MIRO_LOG_BYTES : total;
++	size_t base = total - len;
+ 	__builtin_memset(header, 0, sizeof(header));
+ 	__builtin_memcpy(header, magic, sizeof(magic));
+ 	__builtin_memcpy(header + 8, &len, sizeof(len));
+@@ -923,16 +957,11 @@
+ 	for (uint32_t i = 0; i < blocks; i++) {
+ 		uint32_t offset = i * 4096;
+ 		uint32_t remaining = (uint32_t)len - offset;
+-		if (remaining >= 4096) {
+-			if (!native_ufs_log_write(1 + i, 1, miro_log_ring + offset)) {
+-				return;
+-			}
+-		} else {
+-			__builtin_memset(tail, 0, sizeof(tail));
+-			__builtin_memcpy(tail, miro_log_ring + offset, remaining);
+-			if (!native_ufs_log_write(1 + i, 1, tail)) {
+-				return;
+-			}
++		uint32_t chunk = remaining >= 4096 ? 4096 : remaining;
++		__builtin_memset(tail, 0, sizeof(tail));
++		miro_log_read(tail, base + offset, chunk);
++		if (!native_ufs_log_write(1 + i, 1, tail)) {
++			return;
+ 		}
+ 	}
+ 	native_ufs_log_sync();
+@@ -984,12 +1013,9 @@
+ 		return;
+ 	}
+ 	for (int i = 0; i < size; i++) {
+-		size_t at = miro_log_len;
+-		if (at >= MIRO_LOG_BYTES) {
+-			break;
+-		}
++		size_t at = miro_log_len % MIRO_LOG_BYTES;
+ 		miro_log_ring[at] = str[i];
+-		miro_log_len = at + 1;
++		miro_log_len = miro_log_len + 1;
+ 	}
+ 	/* No volume-triggered flush: a threshold flush can run UFS I/O inside
+ 	 * lock-heavy paths (vm map lock held in shared_region_map_and_slide_setup)

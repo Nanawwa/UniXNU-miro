@@ -1,0 +1,30 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 14] vm: point the cache carrier at the union cryptex path
+
+native_owner_shared_cache_carrier() looks for the cache directory at
+/private/preboot/System/Library/Caches/com.apple.dyld, which is where the
+sheng layout puts it: SystemOS mounted directly at /private/preboot. This
+board runs the SystemOS union at / and binds /System at
+/private/preboot/Cryptexes/OS/System, so the same directory on the same
+verified cryptex volume sits one level deeper. With the sheng path the
+lookup fails, the carrier refuses, shared_region_map_and_slide_np leaves
+the region empty, and dyld aborts with (no such file, no dyld cache).
+
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2246,7 +2246,14 @@
+ #else
+ 	const char *cache_uuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
+ #endif
+-	const char *directory = "/private/preboot/System/Library/Caches/com.apple.dyld";
++	/* miro: the union layout binds /System at
++	 * /private/preboot/Cryptexes/OS/System (native_cryptex_os_bind), so the
++	 * cache directory lives one level deeper than the sheng layout this file
++	 * was written for, where SystemOS is mounted directly at /private/preboot.
++	 * With the sheng path the lookup fails, the carrier refuses, and dyld's
++	 * shared_region_map_and_slide_np leaves the region empty -- the "no dyld
++	 * cache" abort. Same volume, same directory vnode, one deeper path. */
++	const char *directory = "/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld";
+ 	vnode_t expected_parent = NULLVP, device_vnode;
+ 	dev_t root_device = NODEV, cache_device = NODEV, expected = NODEV;
+ 	char device_path[64];

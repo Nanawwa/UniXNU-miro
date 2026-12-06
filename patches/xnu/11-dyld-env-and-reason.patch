@@ -1,0 +1,72 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 11] dyld: hand launchd the cache directory, and record why it died
+
+Two unrelated-looking lines, one boot:
+
+1. DYLD_SHARED_CACHE_DIR sat inside #if !XNU_OWNER_UNION_SYSTEMOS, so with the
+   SystemOS union enabled -- this board -- the variable was never set and launchd
+   was executed with an empty environment. The crash record shows it verbatim as
+   an empty "DYLD ENV:" line. The union answers these paths at "/", so the
+   variable must name the path launchd resolves, without a mount prefix.
+
+2. A process that aborts carries its own explanation in the exit reason, and
+   launchd reaches abort() with sig6 while its stderr goes to a console this
+   board cannot read back. Copy that text into the crash record.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7301,15 +7301,26 @@
+ 				snprintf(native_owner_cache_names_src, sizeof(native_owner_cache_names_src), "caches");
+ 			}
+ 		}
+-#if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+-		const char *cache_dir = "/System/Library/Caches/com.apple.dyld";
+-		if (!(mask & 1) && (mask & 2)) {
+-			cache_dir = "/System/Library/dyld";
+-		} else if (!(mask & 1) && !(mask & 2) && (mask & 4)) {
+-			cache_dir = "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld";
+-		}
+-		snprintf(environment, sizeof(environment), "DYLD_SHARED_CACHE_DIR=%s%s", mountpoint, cache_dir);
++		/* The union root is what launchd sees, and it answers these paths at "/",
++		 * so the variable must name the path launchd will resolve -- no mount
++		 * prefix. This used to sit inside #if !XNU_OWNER_UNION_SYSTEMOS, which
++		 * meant that with the union enabled (this board) the variable was never
++		 * set at all and dyld was handed an empty environment ("DYLD ENV:" in
++		 * the crash record). Pong/HackiOS passes the same variable against its
++		 * preboot mount; here the SystemOS union is what carries the cache. */
++		{
++			const char *cache_dir = "/System/Library/Caches/com.apple.dyld";
++			if (!(mask & 1) && (mask & 2)) {
++				cache_dir = "/System/Library/dyld";
++			} else if (!(mask & 1) && !(mask & 2) && (mask & 4)) {
++				cache_dir = "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld";
++			}
++#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
++			snprintf(environment, sizeof(environment), "DYLD_SHARED_CACHE_DIR=%s", cache_dir);
++#else
++			snprintf(environment, sizeof(environment), "DYLD_SHARED_CACHE_DIR=%s%s", mountpoint, cache_dir);
+ #endif
++		}
+ 		/* miro bring-up: the arm64e probes above can never match this cryptex, so ask
+ 		 * the absolute questions dyld itself asks of the composed root. A root that
+ 		 * carries no cryptex content then shows up as an empty file mask. */
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1828,6 +1828,17 @@
+ 		} \
+ 	} while (0)
+ 	MIRO_APPEND("miro crash: %s pid %d\n", p->p_comm, proc_getpid(p));
++	/* Why the process died, in its own words. A dyld abort carries its message
++	 * in the exit reason ("Library not loaded: ...", "no cache ..."), and that
++	 * text is the only thing that names the failure once the process is gone --
++	 * its stderr went to a console this board cannot read back. */
++	if (PROC_HAS_EXITREASON(p)) {
++		extern char *exit_reason_get_string_desc(struct os_reason *);
++		char *desc = exit_reason_get_string_desc(p->p_exit_reason);
++		if (desc && desc[0]) {
++			MIRO_APPEND("exit reason: %.400s\n", desc);
++		}
++	}
+ 	if (p == current_proc()) {
+ 		extern void miro_boot_regs(char *, unsigned);
+ 		char regs[512];

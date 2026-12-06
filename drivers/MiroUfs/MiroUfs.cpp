@@ -1460,6 +1460,67 @@ extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *
   return 1;
 }
 
+// Last-resort diagnostic channel: header plus text into the first blocks of the crash-log partition. Unlike the log
+// window, the oops ring and the panic probe, it needs neither a window to open nor a GPT range to be re-derived at call
+// time -- only a ready host -- so a boot stays observable when every window refuses. The reader pulls this partition.
+extern "C" int native_ufs_diag_write (uint32_t sequence, const char *text, uint32_t length)
+{
+  if (!gHost.ready || !text || !length) return 0;
+  static uint64_t base = 0;
+  static char name[8] = { 0 };
+  static bool looked = false;
+  if (!looked) {
+    looked = true;
+    uint64_t first = 0, last = 0;
+    const char *why = "";
+    /* The last 32 MiB of the root partition: the board's log reserve, which
+     * Android's mtdoops never touches (it only owns the crash-log partition).
+     * kRootPartition is "linux" and this board has no such entry -- the mount
+     * works only because findRootLayout falls back to "userdata" -- so the same
+     * fallback has to be repeated here or the lookup fails and nothing is ever
+     * written. */
+    static const char *const names[] = { "linux", "userdata" };
+    for (unsigned i = 0; i < sizeof (names) / sizeof (names[0]) && !base; ++i) {
+      if (!rootNamedRange (names[i], &first, &last, &why)) continue;
+      if (last <= first + 8192) continue;
+      base = last - 8191;
+      for (unsigned k = 0; k < 7 && names[i][k]; ++k) name[k] = names[i][k];
+    }
+    if (!base && rootNamedRange ("oops", &first, &last, &why)) {
+      base = first;
+      name[0] = 'o'; name[1] = 'o'; name[2] = 'p'; name[3] = 's';
+    }
+  }
+  if (!base) return 0;
+  constexpr uint32_t kMaxBlocks = 8;
+  if (length > (kMaxBlocks - 1) * 4096) length = (kMaxBlocks - 1) * 4096;
+  /* hostWrite4k() only accepts LBAs inside an opened window, and this channel
+   * never opened one -- so every diagnostic write was refused with
+   * kIOReturnBadArgument before it reached the medium. Claim exactly the blocks
+   * this record uses; if the log window already covers them, use that. */
+  if (!hostInWindow (base, kMaxBlocks)) {
+    (void) hostLogOpen (base, kMaxBlocks);
+    if (!hostInWindow (base, kMaxBlocks)) return 0;
+  }
+  static uint8_t block[4096];
+  for (unsigned i = 0; i < sizeof (block); ++i) block[i] = 0;
+  const char magic[8] = {'M', 'I', 'R', 'O', 'D', 'I', 'A', 'G'};
+  for (unsigned i = 0; i < 8; ++i) block[i] = uint8_t (magic[i]);
+  memcpy (block + 8, &sequence, 4);
+  memcpy (block + 12, &length, 4);
+  for (unsigned i = 0; i < 8; ++i) block[16 + i] = uint8_t (name[i]);
+  if (hostWrite4k (0, base, 1, block) != kIOReturnSuccess) return 0;
+  for (uint32_t done = 0; done < length; done += 4096) {
+    uint32_t chunk = length - done;
+    if (chunk > 4096) chunk = 4096;
+    for (unsigned i = 0; i < sizeof (block); ++i) block[i] = 0;
+    memcpy (block, text + done, chunk);
+    if (hostWrite4k (0, base + 1 + done / 4096, 1, block) != kIOReturnSuccess) return 0;
+  }
+  hostSyncCache ();
+  return 1;
+}
+
 // Bring-up probe: one diagnostic block in the crash-log partition, next to the panic record and independent of the log
 // window. It proves the writer reached the medium even when the log itself is off.
 extern "C" int native_ufs_log_probe (uint32_t status, const char *why)
@@ -1505,13 +1566,27 @@ extern "C" int native_ufs_log_probe (uint32_t status, const char *why)
 extern "C" int native_ufs_panic_write (const char *text, unsigned long length)
 {
   static uint8_t record[kPanicRecordBlocks * 4096];
-  if (!text || !length || !gHost.ready) return 0;
+  if (!text || !length) return 0;
+  /* A panic that lands before IOKit matched this driver would otherwise lose
+   * its record entirely: gHost.ready is false until startRoot() runs the
+   * bring-up, and startRoot() is reached from a personality match that happens
+   * around the very failure this record exists to explain (IOKitBSDInit).
+   * Attempt the bring-up here once. hostBringUp() maps the controller, takes a
+   * physically contiguous DMA buffer and runs a NOP OUT, all of which are
+   * ordinary kernel calls; the two IOSleep() sites yield rather than spin, so
+   * this stays safe from a panic context on the boot CPU.
+   * A refused bring-up leaves the record unwritten exactly as before. */
+  if (!gHost.ready) {
+    const char *why = "";
+    (void)hostBringUp (&why);
+  }
+  if (!gHost.ready) return 0;
   const char *reason = "";
   uint64_t window = 0;
   if (!panicWindowOpen (&window, &reason)) return 0;
   if (length > sizeof (record) - 32) length = sizeof (record) - 32;
   for (unsigned i = 0; i < sizeof (record); ++i) record[i] = 0;
-  const char magic[8] = {'D', 'A', 'D', 'A', 'P', 'N', 'C', '1'};
+  const char magic[8] = {'M', 'I', 'R', 'O', 'P', 'N', 'C', '1'};
   for (unsigned i = 0; i < 8; ++i) record[i] = uint8_t (magic[i]);
   uint32_t version = 1, bytes = static_cast<uint32_t> (length), crc = rootCrc32 (reinterpret_cast<const uint8_t *> (text), length), blocks = kPanicRecordBlocks;
   memcpy (record + 8, &version, 4);
@@ -1600,6 +1675,45 @@ extern char miro_log_ring[];
 extern volatile size_t miro_log_len;
 extern "C" int native_ufs_oops_log_write (uint32_t sequence, const char *text, uint32_t length);
 
+/* Ask ABL for the bootloader once, so the reset below lands in fastboot instead
+ * of Android recovery. Only the 32-byte command field is touched: the slot
+ * metadata later in the same block must survive. */
+/* Hardcoded boot stamp: the head of the last 32 MiB of userdata.
+ * Measured on the reader: userdata has 1003954120 512-byte sectors, so the
+ * 4096-byte LBA is (1003954120 - 65536) / 8 = 125486073.
+ * Magic is built byte-wise; strings(1) will never find it. */
+static void writeBootStamp (uint32_t stage)
+{
+  constexpr uint64_t kAbsLba = 125486073ULL;
+  static uint8_t block[4096];
+  for (unsigned i = 0; i < sizeof (block); ++i) block[i] = 0;
+  const char magic[8] = {'M', 'I', 'R', 'O', 'S', 'T', 'A', 'M'};
+  for (unsigned i = 0; i < 8; ++i) block[i] = uint8_t (magic[i]);
+  memcpy (block + 8, &stage, 4);
+  uint64_t ready = (uint64_t) gHost.ready;
+  memcpy (block + 12, &ready, 4);
+  if (!hostInWindow (kAbsLba, 1)) {
+    (void) hostLogOpen (kAbsLba, 8);
+  }
+  (void) hostWrite4k (0, kAbsLba, 1, block, true);
+  hostSyncCache ();
+}
+
+static void armFastbootOnReset (void)
+{
+  uint64_t first = 0, last = 0;
+  const char *why = "";
+  if (!rootNamedRange ("misc", &first, &last, &why)) return;
+  static uint8_t block[4096];
+  if (hostRead4k (0, first, 1, block) != kIOReturnSuccess) {
+    for (unsigned i = 0; i < sizeof (block); ++i) block[i] = 0;
+  }
+  for (unsigned i = 0; i < 32; ++i) block[i] = 0;
+  const char command[] = "bootonce-bootloader";
+  for (unsigned i = 0; i + 1 < sizeof (command); ++i) block[i] = uint8_t (command[i]);
+  (void)hostWrite4k (0, first, 1, block, true);
+}
+
 static void autoResetThread (void *argument, wait_result_t)
 {
   uint32_t seconds = static_cast<uint32_t> (reinterpret_cast<uintptr_t> (argument));
@@ -1618,11 +1732,51 @@ static void autoResetThread (void *argument, wait_result_t)
     static const char empty[] = "MIRO-SNAPSHOT: console ring empty\n";
     native_ufs_oops_log_write (0x4d49524f, empty, (uint32_t) (sizeof (empty) - 1));
   }
-  register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;
-  register uint64_t x1 __asm__ ("x1") = 0;
-  register uint64_t x2 __asm__ ("x2") = 0;
-  register uint64_t x3 __asm__ ("x3") = 0;
-  __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) :: "memory");
+  {
+    /* Says the watchdog fired and how much console text it saved, so a reader
+     * can tell "the board hung and never got here" from "the snapshot is on the
+     * medium but the reset conduit refused". */
+    char note[64];
+    snprintf (note, sizeof note, "autoreset: ring %u bytes written", (unsigned) len);
+    (void)native_ufs_log_probe (0xD0u, note);
+  }
+  /* Put the same text on the panel, through the one drawing path that is known
+   * to work this late: panic(). The full ring is already on the medium above;
+   * this prints its tail, because the useful lines are the most recent ones and
+   * the panic message buffer is 2 KiB. It also makes the panel state honest --
+   * with boot-progress off and the console routed to a USB sink that never
+   * enumerated, the screen otherwise still shows the entry-probe bands while the
+   * kernel is far past them, which reads as "stuck at the same place". */
+  {
+    char tail[1800];
+    size_t n = len < sizeof tail - 1 ? len : sizeof tail - 1;
+    if (n) {
+      memcpy (tail, text + (len - n), n);
+    }
+    tail[n] = 0;
+    {
+      /* The same console tail, through the channel that needs no window. */
+      char note[96];
+      int h = snprintf (note, sizeof (note), "autoreset ring=%u\n", (unsigned) len);
+      if (h > 0) {
+        static char merged[16 * 1024];
+        size_t room2 = sizeof (merged) - (size_t) h;
+        size_t copy = len < room2 ? len : room2;
+        memcpy (merged, note, (size_t) h);
+        if (copy) memcpy (merged + h, text, copy);
+        (void) native_ufs_diag_write (2, merged, (uint32_t) ((size_t) h + copy));
+      }
+    }
+    armFastbootOnReset ();
+    panic ("MIRO-RING %u of %u bytes (tail on panel, full ring in oops slot)\n%s",
+        (unsigned) n, (unsigned) len, tail);
+  }
+  /* The ladder below is unreachable now that panic() above takes over: panic
+   * runs the panic screen, which has its own reset rungs and its 20 s park
+   * backstop. Kept as a comment for the record: PSCI SYSTEM_RESET reports
+   * NOT_SUPPORTED from the kernel's own context on this board
+   * ("psci hvc=0x00010001 smc=0x00010001"), which is why the reset has to go
+   * through the panic screen's ladder rather than a bare SMC here. */
 }
 
 extern "C" void native_ufs_autoreset_arm (uint32_t seconds)
@@ -1674,7 +1828,7 @@ extern "C" int native_ufs_panic_read (char *dst, unsigned long room, unsigned lo
   if (!panicWindowOpen (&window, &reason)) return -1;
   static uint8_t record[kPanicRecordBlocks * 4096];
   if (hostRead4k (0, window + kProbeBlocks, kPanicRecordBlocks, record) != kIOReturnSuccess) return -1;
-  const char magic[8] = {'D', 'A', 'D', 'A', 'P', 'N', 'C', '1'};
+  const char magic[8] = {'M', 'I', 'R', 'O', 'P', 'N', 'C', '1'};
   for (unsigned i = 0; i < 8; ++i) {
     if (record[i] != uint8_t (magic[i])) return 0;
   }
@@ -2268,9 +2422,26 @@ static void publishThread (void *, wait_result_t)
       gRootDiagnostic.stage = "root window service start";
       gRootDiagnostic.publicationPhase = static_cast<unsigned> (UfsRootPhase::Start);
       gRootDiagnostic.publicationWindow = index;
-      if (!device->start (gPendingProvider)) return false;
+      if (!device->start (gPendingProvider)) {
+        /* Winning the manifest is not enough: the window still has to come up
+         * as a block device, and a refusal here leaves the boot looking exactly
+         * like a rejected manifest from the outside. Record it, because the
+         * IOLog below never leaves the machine while the console is routed to
+         * the QUD sink. */
+        char note[160];
+        snprintf (note, sizeof (note), "MIRO-UFS window %u start FAILED label=%.32s published=%u",
+                  index, device->windowLabel (), native_ufs_blocks_published);
+        (void)native_ufs_panic_write (note, static_cast<unsigned long> (strlen (note)));
+        return false;
+      }
       native_ufs_blocks_published = native_ufs_blocks_published + 1;
       IOLog ("NativeUfs: published %s\n", device->windowLabel ());
+      {
+        char note[160];
+        snprintf (note, sizeof (note), "MIRO-UFS window %u %s published=%u",
+                  index, device->windowLabel (), native_ufs_blocks_published);
+        (void)native_ufs_panic_write (note, static_cast<unsigned long> (strlen (note)));
+      }
       return true;
     }
     bool wait (unsigned index) {
@@ -2529,12 +2700,28 @@ bool NativeUfs::startRoot (IOService *provider)
 {
   const char *why = "";
   native_ufs_root_step = 1;
+  /* The earliest anchor available: if this record is missing from the oops
+   * partition the root personality never matched at all, which is a completely
+   * different failure from a refused bring-up or a rejected manifest. Without
+   * it those two look identical from outside, because every IOLog on this path
+   * goes to a console that by then points at the QUD sink. */
+  {
+    char note[128];
+    snprintf (note, sizeof (note), "MIRO-UFS startRoot entered partition=%s", kRootPartition);
+    (void)native_ufs_panic_write (note, static_cast<unsigned long> (strlen (note)));
+  }
   if (!hostBringUp (&why)) {
     rootDiagnosticFailure (why);
     IOLog ("NativeUfs: root bring-up failed: %s\n", why);
     return false;
   }
   native_ufs_root_step = 2;
+  writeBootStamp (2);
+  {
+    char note[128];
+    snprintf (note, sizeof (note), "MIRO-UFS bring-up OK, reading layout");
+    (void)native_ufs_panic_write (note, static_cast<unsigned long> (strlen (note)));
+  }
   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
   if (!layout || !findRootLayout (layout, kRootPartition, &why)) {
     rootDiagnosticFailure (layout ? why : "root layout allocation failed");
@@ -2542,7 +2729,37 @@ bool NativeUfs::startRoot (IOService *provider)
     if (layout) IOFree (layout, sizeof (RootLayout));
     return false;
   }
+  /* The window and the store both start by asking gStoreGeometry, and nothing
+   * used to fill it: every open therefore refused with "no root layout" and the
+   * board wrote no log at all. The layout above is the same description. */
+  gStoreGeometry.first = layout->rootFirst;
+  gStoreGeometry.last = layout->userdataLast;
+  gStoreGeometry.imageBytes = layout->imageBytes;
+  gStoreGeometry.entriesLba = layout->gptEntriesLba;
+  gStoreGeometry.headerCrc = layout->gptHeaderCrc;
+  gStoreGeometry.entriesCrc = layout->gptEntriesCrc;
+  gStoreGeometry.entryCount = layout->gptEntryCount;
+  gStoreGeometry.valid = true;
   native_ufs_root_step = 3;
+  {
+    /* Unconditional, and independent of every window: records that this boot
+     * reached a usable root layout and that the medium accepts writes. */
+    char note[96];
+    int n = snprintf (note, sizeof (note),
+        "startRoot ok first=%llu last=%llu image=%llu\n",
+        (unsigned long long) layout->rootFirst,
+        (unsigned long long) layout->userdataLast,
+        (unsigned long long) layout->imageBytes);
+    if (n > 0) (void) native_ufs_diag_write (1, note, (uint32_t) n);
+  }
+  {
+    char note[192];
+    snprintf (note, sizeof (note),
+              "MIRO-UFS manifest status=%u magic=%08x %08x windows=%u bytes=%llu",
+              layout->manifestStatus, layout->magic0, layout->magic1,
+              layout->windows, static_cast<unsigned long long> (layout->imageBytes));
+    (void)native_ufs_panic_write (note, static_cast<unsigned long> (strlen (note)));
+  }
   if (layout->manifestStatus != 0) {
     rootDiagnosticFailure ("root manifest rejected");
     IOLog ("NativeUfs: no valid root manifest in %s (status %u, magic %08x %08x)\n",

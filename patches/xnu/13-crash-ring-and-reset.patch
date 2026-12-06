@@ -1,0 +1,85 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 13] crash: carry the console ring and use a reset that works
+
+The record already names the failure (exit reason), but the ring next to
+it holds the dying process stderr -- dyld with DYLD_PRINT_SEARCHING names
+every cache path it probed and why each was refused. The record had room
+for 32 KiB and used 8. Also: the post-record reset was a bare SYSTEM_RESET,
+which this firmware refuses from the kernel (psci 0x00010001); walk the
+panic-screen rungs instead, TZ watchdog included.
+
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1818,7 +1818,10 @@
+ 			return;
+ 		}
+ 	}
+-	char text[8192];
++	/* Record-sized buffer, not stack: the record holds 8 blocks (32 KiB) and the
++	 * ring tail below needs most of it. Static matches the seen[] table above;
++	 * crashes are serialized in practice by the rate limiter. */
++	static char text[31744];
+ 	int at = 0;
+ #define MIRO_APPEND(...) \
+ 	do { \
+@@ -1893,6 +1896,27 @@
+ 			MIRO_APPEND("%s(%d) ", seen[i].name, seen[i].count);
+ 		}
+ 		MIRO_APPEND("\n");
++		/* The console ring's tail, same medium as everything above: the dying
++		 * process's stderr (dyld's DYLD_PRINT_* output, launchd's own messages)
++		 * lands there through conslog, and this record is the only reader of
++		 * that ring the board has. Capped so header + tail stay inside the
++		 * 32 KiB record. */
++		{
++			extern char miro_log_ring[];
++			extern volatile size_t miro_log_len;
++			size_t ring_len = miro_log_len;
++			size_t tail = ring_len < 22000 ? ring_len : 22000;
++			if (tail) {
++				MIRO_APPEND("---- ring tail %u of %u ----\n", (unsigned)tail, (unsigned)ring_len);
++				size_t room = sizeof(text) - 1 - (size_t)at;
++				if (tail > room) tail = room;
++				memcpy(text + at, miro_log_ring + (miro_log_len - tail), tail);
++				at += (int)tail;
++				text[at] = 0;
++			} else {
++				MIRO_APPEND("---- ring empty ----\n");
++			}
++		}
+ 	}
+ #undef MIRO_APPEND
+ 	native_ufs_panic_write(text, (unsigned long)at);
+@@ -1913,11 +1937,27 @@
+ 			do {
+ 				__asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now));
+ 			} while (now < deadline);
+-			register uint64_t x0 __asm__ ("x0") = 0x84000009ULL;
+-			register uint64_t x1 __asm__ ("x1") = 0;
+-			register uint64_t x2 __asm__ ("x2") = 0;
+-			register uint64_t x3 __asm__ ("x3") = 0;
+-			__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) :: "memory");
++			/* The record is on the medium; now actually get back to fastboot.
++			 * A bare SYSTEM_RESET is refused here (the crash record itself
++			 * carries "psci hvc=0x00010001 smc=0x00010001"), so walk the same
++			 * rungs the panic screen uses. The TZ secure watchdog is the rung
++			 * documented to perform the reset rather than answer it, so put it
++			 * ahead of SYSTEM_OFF; every rung before it only prints a refusal. */
++			static const struct { uint64_t id, a1; } rungs[] = {
++				{ 0x84000009ULL, 0 },                 /* SYSTEM_RESET */
++				{ 0x84000011ULL, 0 },                 /* SYSTEM_RESET2 */
++				{ 0x02000108ULL, 0x00000001ULL },     /* TZ secure watchdog */
++				{ 0x84000008ULL, 0 },                 /* SYSTEM_OFF */
++			};
++			for (unsigned r = 0; r < sizeof(rungs) / sizeof(rungs[0]); ++r) {
++				register uint64_t x0 __asm__ ("x0") = rungs[r].id;
++				register uint64_t x1 __asm__ ("x1") = rungs[r].a1;
++				register uint64_t x2 __asm__ ("x2") = 0;
++				register uint64_t x3 __asm__ ("x3") = 0;
++				__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
++				                  :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++				                     "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++			}
+ 		}
+ 	}
+ }

@@ -1,0 +1,50 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 10] arm: let qcom-usb-diag=2 report a successful QUD init
+
+qcom-usb-diag=1 reports only a refusal, which left the harder case
+unexplained: the module reports ACTIVE, the worker thread stays up, and
+still no device appears on the host bus. Mode 2 prints the same status on
+success, which is the only way to see whether DWC3 left reset and what the
+SMMU domain holds. Mode 1 keeps its old meaning.
+
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -126,12 +126,27 @@
+ 	 * screen is the one output path already proven to work this early here, so
+ 	 * the refusal is reported through it. Opt-in keeps an ordinary boot intact.
+ 	 */
+-	if (!qcom_usb_ready) {
++	/* qcom-usb-diag=1 reports a refused controller; =2 reports unconditionally.
++	 *
++	 * A refusal is otherwise silent: the module's own failure line goes to
++	 * boot_progress_persist(), which this port links as a weak no-op wherever
++	 * boot progress is off, so nothing reaches either the screen or a console
++	 * that failed to come up. The panic screen is the only output path proven
++	 * to work this early here.
++	 *
++	 * Mode 2 exists because a *successful* init is the harder case to explain:
++	 * the module reports ACTIVE, the worker stays up, and yet no device appears
++	 * on the host bus. Printing the same status on success is the only way to
++	 * see whether DWC3 really left reset and what the SMMU domain holds.
++	 */
++	if (!qcom_usb_ready || true) {
+ 		unsigned int usb_diag = 0;
+-		if (PE_parse_boot_argn("qcom-usb-diag", &usb_diag, sizeof(usb_diag)) && usb_diag == 1) {
++		/* 1 = report a refusal only; 2 = report either outcome. */
++		if (PE_parse_boot_argn("qcom-usb-diag", &usb_diag, sizeof(usb_diag)) &&
++		    (usb_diag == 2 || (usb_diag == 1 && !qcom_usb_ready))) {
+ 			struct qcom_usb_debug_status st;
+ 			qcom_usb_debug_get_status(&st);
+-			panic("QCOM USB REFUSED phase=%u error=%u core=%d qcom=%u restore=%u\n"
++			panic("QCOM USB %s phase=%u error=%u core=%d qcom=%u restore=%u\n"
+ 			    "dma_mode=%u lease=%u width=%u hwparams0=%x\n"
+ 			    "domain result=%u stage=%u bank=%u slot=%u asid=%u\n"
+ 			    "smr=%llx s2cr=%llx expected=%llx tables=%llx\n"
+@@ -139,6 +154,7 @@
+ 			    "trace a=%x b=%x n=%u polls=%u events=%u io_failed=%u\n"
+ 			    "buffer cap=%llu accepted=%llu overflow=%llu pending=%llu\n"
+ 			    "diag enabled=%u checkpoint=%u",
++			    qcom_usb_ready ? "ACTIVE" : "REFUSED",
+ 			    st.phase, st.error, st.core_result, st.qcom_result, st.restore_result,
+ 			    st.dma_mode, st.dma_lease_active, st.dma_address_width, st.hwparams0,
+ 			    st.domain_result, st.domain_stage, st.domain_bank, st.domain_slot, st.domain_asid,

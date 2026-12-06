@@ -1,0 +1,52 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 20] exec: report where the preboot cryptex view stops
+
+/private/preboot is required by dyld for its cache path and by APFS
+for the role-0x10 (Preboot) volume lookup. native_cryptex_os_view
+builds it with bindfs mounts but every early return was silent, so
+the console could not say whether the parents, the union bind, or
+the System/usr binds failed. Print each step and the final stage.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7791,29 +7791,40 @@
+ 	static const char *const points[] = {"/private/var/ngpu/preboot/Cryptexes/OS/System/", "/private/var/ngpu/preboot/Cryptexes/OS/usr/"};
+ 	vnode_t probe = NULLVP;
+ 	int error = 0;
++	/* dyld needs /private/preboot for its cache path and the APFS role-0x10
++	 * (Preboot) lookup. This function builds it, but every early return used
++	 * to be silent; print the entry and each step so the console says where
++	 * it stopped. */
++	printf("MIRO-PREBOOT enter\n");
+ 	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]) && !error; ++i) {
+ 		error = native_gpu_addon_parents(p, scratch, points[i]);
++		printf("MIRO-PREBOOT parents[%zu]=%d\n", i, error);
+ 	}
+ 	if (error) {
+ 		native_cryptex_os_status = error;
++		printf("MIRO-PREBOOT parents failed stage=%d status=%d\n", native_cryptex_os_stage, error);
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 1;
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/private/preboot", MNT_UNION))) {
++		printf("MIRO-PREBOOT preboot bind failed %d\n", error);
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 2;
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/System", "/private/preboot/Cryptexes/OS/System", 0))) {
++		printf("MIRO-PREBOOT System bind failed %d\n", error);
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 3;
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/usr", "/private/preboot/Cryptexes/OS/usr", 0))) {
++		printf("MIRO-PREBOOT usr bind failed %d\n", error);
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 4;
++	printf("MIRO-PREBOOT complete stage=4\n");
+ 	error = vnode_lookup("/System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist", 0, &probe,
+ 	    vfs_context_current());
+ 	if (!error) {

@@ -1,0 +1,31 @@
+diff -ruN a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5114,8 +5114,27 @@
+ 	NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1,
+ 	    segflg, path, ctx);
+ 
++	char miro_open_path[96];
++	static unsigned miro_open_seen;
++	int miro_open_log = 0;
++	miro_open_path[0] = 0;
++	if (segflg == UIO_USERSPACE && path &&
++	    vfs_context_proc(ctx) != PROC_NULL &&
++	    proc_pid(vfs_context_proc(ctx)) == 1 &&
++	    miro_open_seen < 80) {
++		size_t miro_open_len = 0;
++		if (copyinstr(path, miro_open_path, sizeof(miro_open_path) - 1,
++		    &miro_open_len) == 0) {
++			miro_open_log = 1;
++			++miro_open_seen;
++		}
++	}
+ 	error = open1at(ctx, ndp, flags, vap, NULL, NULL, retval, fd, AUTH_OPEN_NOAUTHFD);
+ 
++	if (miro_open_log) {
++		printf("MIRO-OPEN#%u err=%d dirfd=%d %s\n", miro_open_seen, error,
++		    fd, miro_open_path);
++	}
+ 	kfree_type(typeof(*__open_data), __open_data);
+ 
+ 	return error;

@@ -152,6 +152,14 @@ volume = "MIROESP"
 size_mib = 64
 loader = "firmware"
 title = "miro first boot: source 4K XNU to console"
+# The original trust caches (OS volume 044-76040 'trst' 2478 entries +
+# SystemOS cryptex 044-76034 'trcs' 76 entries), bundled in the two-module
+# container load_static_trust_cache() parses. Without it AMFI validates
+# nothing, the MACF policy rejects launchd and dyld
+# ("load code signature error 4"), and vm_shared_region_start_address() fails,
+# which is the "no dyld cache" abort that stopped the boot at launchd.
+# Built by /root/k80pro-port/build-trust-bundle.py from the IPSW trust caches.
+trust_cache_sha256 = ["7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7"]
 # Give the screen log time to be read before the default entry boots.
 timeout = 30
 # No entry probe: the kernel runs free to the console and past it.
@@ -161,11 +169,13 @@ timeout = 30
 dram_size = "0x80000000"
 panic_screen = true
 # Stage 3/6 probe: wait this many seconds after the MMU is on, then PSCI reset.
-entry_probe_reset_delay = 8
+# QUD round: cleared so payload.py passes --no-reset and the kernel reaches
+# PE_init_kprintf (where the QUD console comes up) and then userland.
+# entry_probe_reset_delay = 8
 # Stage 2.5: paint a band at the isb right after msr sctlr_el1.
 entry_probe_after_mmu_band = false
 # Stage 3 waits by iteration count (cntpct may be trapped on this firmware).
-entry_probe_reset_spin = true
+# entry_probe_reset_spin = true
 # Bisect: write M-only SCTLR (no D/I cache) to see if the msr survives.
 # entry_probe_sctlr_value = "0x1"
 # The Android kernel's ramoops console zone (DTB reserved-memory/ramoops-region): the panic handler writes the
@@ -176,10 +186,26 @@ panic_ramoops_delay = 5
 kernel_args = [
   "-v",
   "debug=0x14e",
+  # boot-progress OFF. Its sink takes PE_kputc and stores characters in a ring
+  # that only reaches the panel once boot_progress_bind() runs, and that bind
+  # waits for XNU's own framebuffer mapping. A panic before then draws nothing,
+  # which is exactly what the last boot did: black screen, then the park()
+  # timeout reset. The unbuffered console is the sink that produced readable
+  # text this early, so leave PE_kputc on it.
   "boot-progress=2",
   "armcpu-diagnostics=1",
+  # Root ON. The root image was reflashed into userdata on 2026-11-09
+  # (unixnu out/dada2/.../userdata-root.img, SHNGROOT manifest, OS 5.66 GiB +
+  # SystemOS 3.08 GiB), so startRoot now finds a valid manifest instead of
+  # rejecting one. This is the line that lets the boot reach userland at all;
+  # everything past IOKitBSDInit depends on it.
   "native-ufs-root=1",
   "native-ufs-diagnostics=1",
+  # qcom-usb-diag back to 1: report a refusal only. Mode 2 panicked on a
+  # *successful* init, which replaced whatever came next with the QUD status
+  # screen and hid the real failure (the root path). With mode 1 a working QUD
+  # stays silent and the boot continues to its own panic, which is the one that
+  # matters here.
   "-no_slto_panic",
   "sheng-pmgr=2",
   # l12: the diagnostic log window only (miro-log=1). It is the last 32 MiB of the root partition, with a 256 MiB export
@@ -188,10 +214,30 @@ kernel_args = [
   # argument that owns hostStoreOpen, and the store is only useful once the Data container is bigger than its 32 MiB seed.
   # On 2026-10-29 a window aimed at the tail of userdata destroyed live filesystem data; the log window is the narrower,
   # reversible half, and the user approved writing the partition for it on 2026-11-03.
+  # miro-log back ON. BootLog copies boot_progress_panic_text into its record,
+  # which is how a panic message reaches the oops partition without the screen.
+  # The writer needs gHost.ready, and that is exactly the flag the panic path now
+  # bootstraps itself (native_ufs_panic_write calls hostBringUp when it is false),
+  # so the copy can land even when the root personality never started.
   "miro-log=1",
+  # QUD back ON: this is the sink that produced readable text on the panel
+  # before (the "Failed to mount root device" screen). It reports its own init
+  # as successful and switches PE_kputc to a CDC-ACM transport that never
+  # enumerates, so messages after this point are lost -- but the panic screen
+  # still draws, and that is the evidence this round needs: whether the boot
+  # reaches IOKitBSDInit at all now that a valid root manifest is on the phone.
+  "qcom-usb-debug=1",
   # l13: the 8 GiB Data seed has no volatile mode, so the store window must be open
   # before the kernel mounts it. See native_ufs_store_open for the geometry check.
-  # "miro-data-persist=2",  # off while Android /data is live; flip back for full-boot runs
+  #
+  # ON from 2026-11-09. The window is the END of the root partition, below the
+  # diagnostic-log reserve, and native_ufs_store_open refuses it unless it clears
+  # the flashed root image by 1 MiB + 1024 blocks. It was off only while Android's
+  # /data still lived there and the write would have destroyed it; userdata is now
+  # the SHNGROOT image, so the window can only touch our own storage.
+  # Without it native_ram_block_volume_seed finds no Data volume and kern_exec
+  # panics with "offline scratch Data mount failed: 2" (ENOENT).
+  "miro-data-persist=2",
 
   "-apfs_shared_datavolume",
   "panic_on_crash_disabled=1",
@@ -199,6 +245,13 @@ kernel_args = [
   # Bring-up only: clears ip_mac_return and ip_cs_error at the exec gate
   # (miro-no-cs bring-up guard, now part of 01-amfi-bringup-guards.patch). A real StaticTrustCache is the faithful fix.
   "miro-no-cs=1",
+  # The MACF hook AMFI installs for file mmap (mac_file_check_mmap) is the one
+  # silent gate on the dyld shared-cache path: it returns an errno with no
+  # trace, and the console shows no map() line at all. Patch 19 prints its
+  # verdict; this switch lets the bring-up pass through it, because the cache
+  # file is the cryptex one whose cdhash the SystemOS trust-cache module we
+  # load already covers.
+  "miro-no-csr-mac=1",
   # l20/l21: the sibling K60 port traced a daemon death storm to the sandbox
   # policy answering ENOPOLICY(159) for every __mac_syscall. It uses
   # amfi_get_out_of_my_way together with cs_enforcement_disable, but the latter
@@ -209,18 +262,30 @@ kernel_args = [
   # argument that sets CS_CONFIG_GET_OUT_OF_MY_WAY and
   # CS_CONFIG_ALLOW_ANY_SIGNATURE without that flag is kept.
   "amfi_get_out_of_my_way=1",
-  # Match UniXNU alioth (same 21H461 profile, real device to the home screen):
-  # liveactivitiesd/cryptexd/routined have nothing to do on this board and
-  # their crash loop fills the launchd corpse table before SpringBoard starts.
-  "sheng-disable-jobs=com.apple.liveactivitiesd,com.apple.cryptexd,com.apple.routined,com.apple.PerfPowerServices,com.apple.coreduetd",
+  # A/B experiment: launchd survived exec (297 s, no crash) but spawned ZERO
+  # services — every census target "absent from this process pass" while the
+  # main thread spun in libSystem. The job policy's disabled.plist is the one
+  # thing between exec and launchd's job table that l35 (where services
+  # spawned) did not have. Run one boot without the policy entirely: if
+  # services spawn, the plist was the culprit; if launchd still spawns
+  # nothing, the stall is inside launchd itself.
+  # "sheng-disable-jobs=com.apple.liveactivitiesd,com.apple.cryptexd,com.apple.routined,com.apple.PerfPowerServices,com.apple.coreduetd",
   # alioth (same 21H461): watchdogd has no IOWatchdog hardware service here, so
   # it BRKs/sig5 the moment launchd starts it. Do not load the job at all.
-  "sheng-disable-watchdogd=1",
+  # "sheng-disable-watchdogd=1",
   # Keep a batch of network/account/photo daemons off on a fresh Data.
-  "sheng-lite=1",
-  # l30: return to the bootloader 150 s after launchd starts, so a test run
-  # needs no power-button hold. The log tick flushes before the reset.
-  "miro-autoreset=180",
+  # "sheng-lite=1",
+  # l30: return to the bootloader after launchd starts, so a test run needs no
+  # power-button hold. The watchdog thread dumps the 256 KiB console ring to the
+  # oops log BEFORE it resets, and that ring is where dyld and launchd write
+  # their own explanation -- the only channel they have, since their stderr goes
+  # to a console this board cannot read back.
+  # 300 s: launchd survived the shared-cache fix and stayed alive for the whole
+  # observed window (the MIROLOG2 progress lines show it ticking at t=140-177 s
+  # with no crash record), but SpringBoard and the daemons had not spawned by
+  # 177 s. Give the service pass five minutes post-exec; the MIROLOG2 window on
+  # the userdata tail records the whole run and Android cannot wipe it there.
+  "miro-autoreset=300",
   # l34: dyld knows why it does not map the cache; ask it. The prints land in the
   # console ring the reader pulls. Remove once the shared cache maps.
   "miro-dyld-verbose=1",

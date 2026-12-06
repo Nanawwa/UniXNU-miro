@@ -1,0 +1,63 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 09] bsd: report a QUD worker refusal through the panic screen
+
+Patch 07 starts a scheduler thread that owns the controller, and the first
+thing that thread learns is whether the controller actually came up. When it
+did not, the only report is a kprintf, and by that point PE_kputc already
+points at the module's own CDC-ACM sink: the message is written into the very
+transport that never enumerated. The refusal is therefore invisible on a board
+where boot progress is off and no serial console exists.
+
+The panic screen works at this point in the boot, so make the same status
+available there, under the same opt-in argument patch 08 uses.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1447,6 +1447,46 @@ qcom_usb_worker(void *argument, wait_result_t wait_result)
+ 	qcom_usb_debug_get_status(&status);
+ 	if (status.phase != QCOM_USB_DEBUG_ACTIVE) {
+ 		kprintf("QCOM USB WORKER unavailable phase=%u error=%u\n", status.phase, status.error);
++		/* qcom-usb-diag=1: this thread is usually the first place the refusal
++		 * becomes visible, and by then PE_kputc already points at the module's
++		 * own sink, so the kprintf above is written into the transport that
++		 * never came up. The panic screen is the one sink that always works,
++		 * so route the status there when the diagnostic argument asks for it.
++		 */
++		{
++			unsigned int usb_diag = 0;
++			if (PE_parse_boot_argn("qcom-usb-diag", &usb_diag, sizeof(usb_diag)) && usb_diag == 1) {
++				panic("QCOM USB WORKER unavailable phase=%u error=%u\n"
++				    "core=%d qcom=%u restore=%u dma_mode=%u lease=%u width=%u\n"
++				    "domain result=%u stage=%u bank=%u slot=%u asid=%u\n"
++				    "smr=%llx s2cr=%llx expected=%llx tables=%llx\n"
++				    "vbus saved=%x owned=%u phy saved=%x owned=%u applied=%u\n"
++				    "trace a=%x b=%x n=%u polls=%u events=%u io_failed=%u\n"
++				    "hwparams0=%x counter=%llu cache_line=%llu dropped=%llu\n"
++				    "buffer cap=%llu accepted=%llu overflow=%llu pending=%llu",
++				    status.phase, status.error,
++				    status.core_result, status.qcom_result, status.restore_result,
++				    status.dma_mode, status.dma_lease_active, status.dma_address_width,
++				    status.domain_result, status.domain_stage, status.domain_bank,
++				    status.domain_slot, status.domain_asid,
++				    (unsigned long long)status.domain_last_address,
++				    (unsigned long long)status.domain_last_readback,
++				    (unsigned long long)status.domain_last_expected,
++				    (unsigned long long)status.tables_pa,
++				    status.vbus_saved, status.vbus_owned,
++				    status.phy_saved, status.phy_owned, status.phy_applied,
++				    status.trace_a, status.trace_b, status.traces,
++				    status.poll_calls, status.last_poll_events, status.io_failed,
++				    status.hwparams0,
++				    (unsigned long long)status.counter_frequency,
++				    (unsigned long long)status.cache_line,
++				    (unsigned long long)status.dropped,
++				    (unsigned long long)status.buffer_capacity,
++				    (unsigned long long)status.buffer_accepted,
++				    (unsigned long long)status.buffer_overflow,
++				    (unsigned long long)status.buffer_pending);
++			}
++		}
+ 		goto stopped;
+ 	}
+ 	__atomic_store_n(&qcom_usb_worker_state, 2u, __ATOMIC_RELEASE);

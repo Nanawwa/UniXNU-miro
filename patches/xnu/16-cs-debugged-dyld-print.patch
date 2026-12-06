@@ -1,0 +1,26 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 16] exec: set CS_DEBUGGED under miro-no-cs so dyld honors DYLD_PRINT
+
+launchd survives exec now, but its census row is static (one thread,
+TH_RUN, no wait event, the same upcb PC for minutes) and the console goes
+silent right after the shared-region lines. dyld ignores every DYLD_PRINT
+variable unless the process is CS_DEBUGGED, and AMFI gives launchd
+csflags 0x22002301 — bit 0x1000000 absent — so the search log that would
+name the poll loop is never printed. OR the flag into ip_csflags at the
+same miro-no-cs gate that already clears the policy refusals.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9286,6 +9286,12 @@
+ 			os_reason_free(imgp->ip_cs_error);
+ 			imgp->ip_cs_error = OS_REASON_NULL;
+ 		}
++		/* miro bring-up: CS_DEBUGGED makes dyld honor DYLD_PRINT_* — its search
++		 * log is the one channel that names what launchd's poll loop is doing
++		 * after exec (the console ring the MIROLOG2 window carries). Without
++		 * the flag launchd's csflags (0x22002301) exclude CS_DEBUGGED and dyld
++		 * ignores every DYLD_PRINT variable, so post-exec userspace is silent. */
++		imgp->ip_csflags |= CS_DEBUGGED;
+ 	}
+ 	if (imgp->ip_mac_return != 0) {
+ 		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec MAC policy REFUSED");

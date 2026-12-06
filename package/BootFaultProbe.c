@@ -34,6 +34,26 @@ static void capture_exception(void *saved,unsigned esr,uint64_t far) {
 }
 
 void boot_progress_user_breakpoint(void *saved,unsigned esr) {capture_exception(saved,esr,0);}
+
+// Register line + short FP backtrace for the dying thread, formatted for the
+// miro crash record. No allocation; copyin only. Called from proc_prepareexit
+// on the exiting thread, which is exactly the thread whose regs matter.
+void miro_boot_regs(char *out, unsigned capacity) {
+ arm_saved_state_t *state=find_user_regs(current_thread());
+ if(!state||!is_saved_state64(state)){out[0]=0;return;}
+ unsigned n=snprintf(out,capacity,"regs pc %llx lr %llx sp %llx fp %llx far %llx slide %x bt",
+  (unsigned long long)get_saved_state_pc(state),(unsigned long long)get_saved_state_lr(state),
+  (unsigned long long)get_saved_state_sp(state),(unsigned long long)get_saved_state_fp(state),
+  (unsigned long long)saved_state64(state)->far,current_task()->task_shared_region_slide);
+ uint64_t frame=(uint64_t)get_saved_state_fp(state);
+ for(unsigned d=0;d<12&&frame&&!(frame&15)&&n+16<capacity;++d){
+  uint64_t pair[2];
+  if(copyin(frame,pair,sizeof(pair)))break;
+  n+=snprintf(out+n,capacity-n," %llx",(unsigned long long)pair[1]);
+  if(pair[0]<=frame||pair[0]-frame>1048576)break;
+  frame=pair[0];
+ }
+}
 void boot_progress_user_abort(void *saved,unsigned esr,uint64_t far) {capture_exception(saved,esr,far);}
 // No user memory access on the ordinary noncritical exit reporting path.
 // A captured exception can have a handler; correlate only with a real exit.

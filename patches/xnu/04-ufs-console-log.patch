@@ -2,7 +2,7 @@ diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
 index aeac9d3..a3cbcd8 100644
 --- a/osfmk/kern/printf.c
 +++ b/osfmk/kern/printf.c
-@@ -862,12 +862,240 @@ conslog_putc(char c)
+@@ -862,12 +862,237 @@ conslog_putc(char c)
  #endif
  }
  
@@ -102,7 +102,7 @@ index aeac9d3..a3cbcd8 100644
 +static volatile int miro_oops_busy;
 +static uint32_t miro_oops_seq;
 +
-+static void
++static void __unused
 +miro_log_oops_flush(void)
 +{
 +	extern int native_ufs_oops_log_write(uint32_t, const char *, uint32_t)
@@ -135,14 +135,11 @@ index aeac9d3..a3cbcd8 100644
 +		miro_log_ring[at] = str[i];
 +		miro_log_len = at + 1;
 +	}
-+	/* Throttle by volume, not by time: a hanging boot tells its whole story in
-+	 * a second or two. Blocking context only - the UFS writer cannot run from
-+	 * an interrupt, and must not recurse into its own printf output. */
-+	if (miro_log_len >= MIRO_OOPS_CHUNK &&
-+	    (miro_log_len % MIRO_OOPS_CHUNK) < (size_t) size &&
-+	    get_preemption_level() == 0) {
-+		miro_log_oops_flush();
-+	}
++	/* No volume-triggered flush: a threshold flush can run UFS I/O inside
++	 * lock-heavy paths (vm map lock held in shared_region_map_and_slide_setup)
++	 * and hang the boot - the MIRO-SRMAP enter printf was the last thing the
++	 * previous round did. The ring drains only from miro_log_tick, which runs
++	 * as its own kernel thread in thread context. */
 +}
 +
 +/* Every kernel printf goes through vprintf_internal's putc callback. Capture

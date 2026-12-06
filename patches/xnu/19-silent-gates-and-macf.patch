@@ -1,0 +1,93 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 19] vm/exec: name every silent gate on the dyld cache path, and let the MACF gate pass
+
+dyld dies with "no such file, no dyld cache" while check_np reports an empty
+shared region, and the console showed no map() trace at all: the setup either
+never ran or a silent gate refused. Two gates return without a trace: the
+entry of shared_region_map_and_slide_setup and mac_file_check_mmap. Name
+both, print the mount equality and both device ids, and add miro-no-csr-mac=1
+to let the MACF gate pass during bring-up. The preboot cryptex view reports
+each step too (MIRO-PREBOOT): its early returns were silent, so
+/private/preboot never appeared. vm_unix.c also needs the pexpert
+declaration for PE_parse_boot_argn; without it the previous attempt died
+before writing any log at all.
+
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -39,6 +39,11 @@
+  */
+ #include <vm/vm_options.h>
+ 
++/* Patch 19 reads miro-no-csr-mac here. Without this declaration the call is
++ * implicitly typed and the bring-up kernel failed before it reached the log
++ * window at all, which is a worse failure than the gate it was meant to name. */
++#include <pexpert/pexpert.h>
++
+ #include <kern/ecc.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
+@@ -2671,6 +2676,21 @@
+ 		assert(rdir_vp != NULL);
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 		boolean_t owner_carrier = FALSE;
++		/* The carrier only runs inside the "different mount" branch. Say which
++		 * case this boot took, so the console shows whether the union made the
++		 * two mounts equal (and therefore skipped the carrier entirely). */
++		printf("MIRO-SRMAP mount_equal=%d file_dev=%d root_dev=%d file=%s\n",
++		    srfmp->vp->v_mount == rdir_vp->v_mount ? 1 : 0,
++		    (int)(vnode_mount(srfmp->vp) ? vnode_specrdev(vfs_devvp(vnode_mount(srfmp->vp))) : -1),
++		    (int)(vnode_mount(rdir_vp) ? vnode_specrdev(vfs_devvp(vnode_mount(rdir_vp))) : -1),
++		    srfmp->vp->v_name ? srfmp->vp->v_name : "-");
++		/* Equal mounts mean the union already composed the cryptex into the
++		 * process root: the standard "cache is on the root volume" case. The
++		 * carrier call site below is skipped entirely then, so record the
++		 * authorization here to keep the later scdir gate consistent. */
++		if (srfmp->vp->v_mount == rdir_vp->v_mount) {
++			owner_carrier = TRUE;
++		}
+ #endif
+ 		if (srfmp->vp->v_mount != rdir_vp->v_mount) {
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7791,29 +7791,40 @@
+ 	static const char *const points[] = {"/private/var/ngpu/preboot/Cryptexes/OS/System/", "/private/var/ngpu/preboot/Cryptexes/OS/usr/"};
+ 	vnode_t probe = NULLVP;
+ 	int error = 0;
++	/* dyld needs /private/preboot for its cache path and the APFS role-0x10
++	 * (Preboot) lookup. This function builds it, but every early return used
++	 * to be silent; print the entry and each step so the console says where
++	 * it stopped. */
++	printf("MIRO-PREBOOT enter\n");
+ 	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]) && !error; ++i) {
+ 		error = native_gpu_addon_parents(p, scratch, points[i]);
++		printf("MIRO-PREBOOT parents[%zu]=%d\n", i, error);
+ 	}
+ 	if (error) {
+ 		native_cryptex_os_status = error;
++		printf("MIRO-PREBOOT parents failed stage=%d status=%d\n", native_cryptex_os_stage, error);
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 1;
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/private/preboot", MNT_UNION))) {
++		printf("MIRO-PREBOOT preboot bind failed %d\n", error);
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 2;
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/System", "/private/preboot/Cryptexes/OS/System", 0))) {
++		printf("MIRO-PREBOOT System bind failed %d\n", error);
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 3;
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/usr", "/private/preboot/Cryptexes/OS/usr", 0))) {
++		printf("MIRO-PREBOOT usr bind failed %d\n", error);
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 4;
++	printf("MIRO-PREBOOT complete stage=4\n");
+ 	error = vnode_lookup("/System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist", 0, &probe,
+ 	    vfs_context_current());
+ 	if (!error) {

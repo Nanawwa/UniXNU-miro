@@ -65,6 +65,12 @@ extern int printf(const char *fmt, ...);
 #define QUP_GCC_BCR_OFF         0x39000U  // reset branch: bit0 = asserted
 #define QUP_GCC_GDSCR_OFF       0x39004U  // legacy GDSCR; bit31 = PWR_ON
 #define QUP_GCC_CFG_GDSCR_OFF   0x39008U  // CFG_GDSCR; bit16 = POWER_UP_COMPLETE
+// The five USB branch clock CBCRs, from the board's own gcc-sm8750.c. The old
+// comment claimed these halt registers were in no device tree; the vendor
+// kernel source has them, so the honest answer is a read, not "unknown".
+#define QUP_GCC_CBCR_MASTER     0x39018U
+#define QUP_GCC_CBCR_MOCK_UTMI  0x3902cU
+#define QUP_GCC_CBCR_SLEEP      0x39028U
 
 // DWC3 core register offsets, relative to QUP_DWC3_BASE.
 #define QUP_DWC3_GSNPSID        0x0c120U
@@ -216,10 +222,17 @@ qup_probe_once(const char *tag)
 	    s.cfg_power_up);
 	printf("QUSB PROBE %s bcr=0x%08x reset_asserted=%u\n", tag, s.gcc_bcr,
 	    s.gcc_bcr & 1U);
-	// The five USB branch clocks cannot be checked: their halt registers are not
-	// in any device tree this port could read. Saying "unknown" is the honest
-	// answer; a guessed offset would produce a confident wrong one.
-	printf("QUSB PROBE %s cbcr=skipped(offset unknown) clock_verdict=unknown\n", tag);
+	/* USB branch clocks: gcc-sm8750.c names master 0x39018, mock_utmi
+	 * 0x3902c and sleep 0x39028. Bit 31 is CLK_OFF (1 = halted); bit 0 is
+	 * this CPU's vote and may legitimately be 0 on a voted clock. */
+	{
+		uint32_t master = 0, utmi = 0, sleep_clk = 0;
+		qup_read32(&gcc, QUP_GCC_CBCR_MASTER, &master);
+		qup_read32(&gcc, QUP_GCC_CBCR_MOCK_UTMI, &utmi);
+		qup_read32(&gcc, QUP_GCC_CBCR_SLEEP, &sleep_clk);
+		printf("QUSB PROBE %s cbcr master=%08x utmi=%08x sleep=%08x\n",
+		    tag, master, utmi, sleep_clk);
+	}
 
 	// ---- DWC3 core ----
 	// Reading a controller inside a collapsed power domain is exactly the kind of
@@ -375,6 +388,15 @@ void
 qcom_usb_probe_early(void)
 {
 	qup_probe_once("early");
+	/* One-time reboot-reason mark: every later reset (timed, watchdog, long
+	 * power key, or a QUD PSCI reset) lands in fastboot instead of Android
+	 * recovery. Android cannot boot because SHNGROOT owns userdata, so it
+	 * used to loop until the battery died. Weak: no-op without SPMI. */
+	{
+		extern int boot_reset_mark_bootloader(char *, unsigned);
+		char mark_text[128];
+		(void)boot_reset_mark_bootloader(mark_text, sizeof(mark_text));
+	}
 }
 STARTUP(KPRINTF, STARTUP_RANK_LAST, qcom_usb_probe_early);
 

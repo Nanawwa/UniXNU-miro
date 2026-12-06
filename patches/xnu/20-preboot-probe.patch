@@ -1,0 +1,47 @@
+diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7798,7 +7798,9 @@
+ 	printf("MIRO-PREBOOT enter\n");
++	{ extern int native_ufs_log_probe(uint32_t, const char *) __attribute__((weak_import)); if (&native_ufs_log_probe) native_ufs_log_probe(0x71, "PB-enter"); }
+ 	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]) && !error; ++i) {
+ 		error = native_gpu_addon_parents(p, scratch, points[i]);
+ 		printf("MIRO-PREBOOT parents[%zu]=%d\n", i, error);
++		{ extern int native_ufs_log_probe(uint32_t, const char *) __attribute__((weak_import)); if (&native_ufs_log_probe) native_ufs_log_probe(0x72, "PB-parents"); }
+ 	}
+ 	if (error) {
+ 		native_cryptex_os_status = error;
+@@ -7805,4 +7805,5 @@
+ 		printf("MIRO-PREBOOT parents failed stage=%d status=%d\n", native_cryptex_os_stage, error);
++		{ extern int native_ufs_log_probe(uint32_t, const char *) __attribute__((weak_import)); if (&native_ufs_log_probe) native_ufs_log_probe(0x73, "PB-parentsfail"); }
+ 		return;
+ 	}
+ 	native_cryptex_os_stage = 1;
+@@ -7809,5 +7809,6 @@
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/private/var/ngpu/preboot", "/private/preboot", MNT_UNION))) {
+ 		printf("MIRO-PREBOOT preboot bind failed %d\n", error);
++		{ extern int native_ufs_log_probe(uint32_t, const char *) __attribute__((weak_import)); if (&native_ufs_log_probe) native_ufs_log_probe(0x74, "PB-prebootfail"); }
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+@@ -7815,5 +7815,6 @@
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/System", "/private/preboot/Cryptexes/OS/System", 0))) {
+ 		printf("MIRO-PREBOOT System bind failed %d\n", error);
++		{ extern int native_ufs_log_probe(uint32_t, const char *) __attribute__((weak_import)); if (&native_ufs_log_probe) native_ufs_log_probe(0x75, "PB-systemfail"); }
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+@@ -7821,5 +7821,6 @@
+ 	if ((error = native_cryptex_os_bind(p, scratch, "/usr", "/private/preboot/Cryptexes/OS/usr", 0))) {
+ 		printf("MIRO-PREBOOT usr bind failed %d\n", error);
++		{ extern int native_ufs_log_probe(uint32_t, const char *) __attribute__((weak_import)); if (&native_ufs_log_probe) native_ufs_log_probe(0x76, "PB-usrfail"); }
+ 		native_cryptex_os_status = error;
+ 		return;
+ 	}
+@@ -7826,4 +7826,5 @@
+ 	native_cryptex_os_stage = 4;
+ 	printf("MIRO-PREBOOT complete stage=4\n");
++	{ extern int native_ufs_log_probe(uint32_t, const char *) __attribute__((weak_import)); if (&native_ufs_log_probe) native_ufs_log_probe(0x77, "PB-complete"); }
+ 	error = vnode_lookup("/System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/Info.plist", 0, &probe,
+ 	    vfs_context_current());
+

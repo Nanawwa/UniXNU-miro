@@ -1,0 +1,159 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 4b96ff8..514ff8b 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -19,6 +19,28 @@
+ #include "PersistOverlay.h"
+ #include "DirectDisk.h"
+ 
++/* Bring-up reporting. MiroUfs writes the probe block at the window head and the
++ * panic record at its tail, so a later panic in kern_exec cannot erase what
++ * this says. The Linux reader prints it as `status=0x.. ... why='...'`.
++ * The stage codes name the exact early return that fired:
++ *   0xB1 no /chosen/memory-map      0xB2 both RAMDisk and PackedRAMDisk
++ *   0xB3 no 16-byte range           0xB4 range unusable
++ *   0xB5 ptovirt failed             0xB6 packed layout rejected
++ *   0xB7 import failed              0xB8 started
++ *   0xB9 IOBlockStorageDevice::start failed
++ *   0xC1 no IOMedia iterator        0xC2 more than one UUID match
++ *   0xC3 no NativeRamBlock provider 0xC4 seedInfo false
++ *   0xC5 volume selected
++ */
++extern "C" int native_ufs_log_probe(uint32_t, const char *) __attribute__((weak_import));
++
++static void rbDiag(uint32_t stage, const char *text)
++{
++  if (&native_ufs_log_probe) {
++    (void)native_ufs_log_probe(stage, text);
++  }
++}
++
+ extern "C" {
+ extern unsigned long gPhysBase, gPhysSize;
+ int native_ram_block_volume_device(const char *, dev_t *, char *, size_t);
+@@ -185,12 +207,12 @@ OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
+ 
+ bool NativeRamBlock::start(IOService *provider)
+ {
+-  if (!IOBlockStorageDevice::start(provider)) return false;
++  if (!IOBlockStorageDevice::start(provider)) { rbDiag(0xB9u, "rb: super start failed"); return false; }
+   IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+-  if (!map) return false;
++  if (!map) { rbDiag(0xB1u, "rb: no /chosen/memory-map"); return false; }
+   OSData *packed = OSDynamicCast(OSData, map->getProperty("PackedRAMDisk"));
+   OSData *range = OSDynamicCast(OSData, map->getProperty("RAMDisk"));
+-  if(packed && range){map->release();return false;}
++  if(packed && range){map->release();rbDiag(0xB2u, "rb: both RAMDisk and PackedRAMDisk");return false;}
+   if(packed)range=packed;
+   bool packedInput=packed!=nullptr;
+   uint64_t physical = 0, bytes = 0;
+@@ -199,27 +221,51 @@ bool NativeRamBlock::start(IOService *provider)
+     memcpy(&bytes, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
+   }
+   map->release();
++  if (!range) { rbDiag(0xB3u, "rb: no RAMDisk property"); return false; }
++  if (range->getLength() != 16) {
++    char note[64];
++    snprintf(note, sizeof note, "rb: range length %u", (unsigned)range->getLength());
++    rbDiag(0xB3u, note);
++    return false;
++  }
+   // Boot memory belongs to the loader/kernel; never allocate or free it here.
+   if (!bytes || bytes > 0x80000000 || (physical & 4095) || (!packedInput && (bytes & 4095)) ||
+-      physical < gPhysBase || bytes > gPhysSize || physical - gPhysBase > gPhysSize - bytes) return false;
++      physical < gPhysBase || bytes > gPhysSize || physical - gPhysBase > gPhysSize - bytes) {
++    char note[64];
++    snprintf(note, sizeof note, "rb: range pa=%llx bytes=%llx base=%llx size=%llx",
++             (unsigned long long)physical, (unsigned long long)bytes,
++             (unsigned long long)gPhysBase, (unsigned long long)gPhysSize);
++    rbDiag(0xB4u, note);
++    return false;
++  }
+   memory = reinterpret_cast<uint8_t *>(ml_static_ptovirt(physical));
+-  if (!memory || !(gate = IOLockAlloc())) return false;
++  if (!memory || !(gate = IOLockAlloc())) { rbDiag(0xB5u, "rb: ptovirt/lock failed"); return false; }
+   uint64_t logical=bytes;
+   if(packedInput){
+-    if(!ramPackedLayout(memory,bytes,&logical))return false;
++    if(!ramPackedLayout(memory,bytes,&logical)){
++      /* The container header is what the bootloader handed over. Report its
++       * first bytes so a wrong initrd (or an unfilled memory-map entry) is
++       * distinguishable from a well-formed container that failed a rule. */
++      char note[64];
++      const uint8_t *p = memory;
++      snprintf(note, sizeof note, "rb: layout magic=%02x%02x%02x%02x len=%llx",
++               p[0], p[1], p[2], p[3], (unsigned long long)bytes);
++      rbDiag(0xB6u, note);
++      return false;
++    }
+     struct ImportOps {uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}} ops;
+     if(logical>0x80000000ULL){
+       uint64_t nonzero=0;
+-      if(!seedCountNonzero(memory,bytes,&nonzero))return false;
++      if(!seedCountNonzero(memory,bytes,&nonzero)){ rbDiag(0xB7u, "rb: nonzero count failed"); return false; }
+       big.bytes=logical;big.capacity=nonzero;
+       big.index=static_cast<uint64_t *>(IOMallocZero((nonzero?nonzero:1)*sizeof(uint64_t)));
+       big.page=static_cast<uint8_t **>(IOMallocZero((nonzero?nonzero:1)*sizeof(uint8_t *)));
+-      if(!big.index||!big.page||!seedImportSparse(big,memory,bytes,ops))return false;
++      if(!big.index||!big.page||!seedImportSparse(big,memory,bytes,ops)){ rbDiag(0xB7u, "rb: big import failed"); return false; }
+       isBig=true;sparse.bytes=logical;
+     }else{
+       sparse.bytes=logical;
+       sparse.pages=static_cast<uint8_t **>(IOMallocZero((logical/4096)*sizeof(uint8_t *)));
+-      if(!ramSparseImport(sparse,memory,bytes,ops))return false;
++      if(!ramSparseImport(sparse,memory,bytes,ops)){ rbDiag(0xB7u, "rb: sparse import failed"); return false; }
+     }
+   }
+   capacity = logical / 512;
+@@ -244,6 +290,15 @@ bool NativeRamBlock::start(IOService *provider)
+   online = true;
+   native_ram_block_ready = 1;
+   registerService();
++  {
++    /* The one line that says the Data seed was accepted: logical size of the
++     * volume it exposes, and how many bytes it actually holds. */
++    char note[64];
++    snprintf(note, sizeof note, "rb: OK logical=%llu resident=%llu big=%u",
++             (unsigned long long)logical,
++             (unsigned long long)native_ram_block_resident_bytes, isBig ? 1u : 0u);
++    rbDiag(0xB8u, note);
++  }
+   return true;
+ }
+ 
+@@ -382,7 +437,7 @@ static int selectVolumeSeed(const char *uuid, dev_t *device, char *path, size_t
+   wanted->release(); properties->release();
+   OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;
+   matching->release();
+-  if (!iterator) return 0;
++  if (!iterator) { rbDiag(0xC1u, "rb: no IOMedia iterator"); return 0; }
+   bool selected = false;
+   unsigned matches = 0;
+   dev_t candidate = NODEV;
+@@ -412,12 +467,25 @@ static int selectVolumeSeed(const char *uuid, dev_t *device, char *path, size_t
+     }
+   }
+   iterator->release();
+-  if (!selected || matches != 1) return 0;
++  if (!selected || matches != 1) {
++    /* matches counts IOMedia objects carrying this UUID; 0 means the Data seed
++     * never published a volume, >1 means the UUID is ambiguous. */
++    char note[64];
++    snprintf(note, sizeof note, "rb: seed select matches=%u selected=%u", matches, selected ? 1u : 0u);
++    rbDiag(0xC2u, note);
++    return 0;
++  }
+   *device = candidate;
+   strlcpy(path, candidatePath, size);
+   if(seedBase)*seedBase=base;
+   if(seedBytes)*seedBytes=bytes;
+   if(seedDigest)memcpy(seedDigest,hash,32);
++  {
++    char note[64];
++    snprintf(note, sizeof note, "rb: volume %s at=%llx bytes=%llx",
++             candidatePath, (unsigned long long)base, (unsigned long long)bytes);
++    rbDiag(0xC5u, note);
++  }
+   return 1;
+ }
+ 

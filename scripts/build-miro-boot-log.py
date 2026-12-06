@@ -87,6 +87,19 @@ if result.returncode:
 archive = OUT / 'libMiroBootLog.a'
 archive.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'ar', 'rcs', str(archive), str(obj), str(proc_obj), str(fault_obj), str(policy_obj), str(probe_obj)], check=True)
+# Reboot-into-fastboot control (sheng BootReset transplanted; addresses verified
+# against this phone's own DT). The archive is force-loaded, so a strong
+# boot_reset_bootloader here beats the weak stub.
+reset_source = ROOT / 'kits/miro/MiroBootReset.c'
+reset_obj = OUT / 'MiroBootReset.o'
+reset_command = [str(reset_source) if arg == str(source) else str(reset_obj) if arg == str(obj) else arg for arg in command]
+reset_command += ['-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror']
+result = subprocess.run(reset_command, cwd=record['directory'], capture_output=True, text=True, timeout=120)
+if result.returncode:
+    raise SystemExit(result.stdout[-4000:] + result.stderr[-4000:])
+ar_args = ['xcrun', 'ar', 'rcs', str(archive), str(obj), str(proc_obj),
+           str(fault_obj), str(policy_obj), str(probe_obj), str(reset_obj)]
+subprocess.run(ar_args, check=True)
 (OUT / 'build-report.json').write_text(json.dumps({
     'source_sha256': __import__('hashlib').sha256(source.read_bytes()).hexdigest(),
     'archive_sha256': __import__('hashlib').sha256(archive.read_bytes()).hexdigest(),

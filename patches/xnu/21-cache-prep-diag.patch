@@ -1,0 +1,14 @@
+diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7416,6 +7416,10 @@
+ 	native_owner_cache_stage = 6;
+ done:
+ 	if (mounted_root) vnode_put(mounted_root);
++	printf("MIRO-CACHE stage=%d error=%d mount=%d union=%d sel=%d act=%d ro=%d\n",
++	    native_owner_cache_stage, error, native_owner_cache_mount_status,
++	    native_owner_cache_native_union, (int)native_owner_cache_selected_device,
++	    (int)native_owner_cache_mounted_device, native_owner_cache_readonly);
+ 	int root_recheck = root_authorized && native_verified_block_root_authorized(root_device);
+ 	native_owner_cache_root_recheck = root_recheck;
+ 	if (!root_recheck) error = EAUTH;

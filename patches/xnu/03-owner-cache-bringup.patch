@@ -802,7 +802,7 @@
  int
  exit1(proc_t p, int rv, int *retval)
  {
-@@ -1695,6 +1767,155 @@
+@@ -1695,6 +1767,151 @@
  
  static TUNABLE(bool, panic_on_crash_disabled, "panic_on_crash_disabled", false);
  
@@ -867,15 +867,11 @@
 +		} \
 +	} while (0)
 +	MIRO_APPEND("miro crash: %s pid %d\n", p->p_comm, proc_getpid(p));
-+	MIRO_APPEND("wait_status 0x%x: %s signal %d exit %d\n", rv,
-+	    WIFSIGNALED(rv) ? "signalled" : (WIFEXITED(rv) ? "exited" : "other"),
-+	    WIFSIGNALED(rv) ? WTERMSIG(rv) : -1,
-+	    WIFEXITED(rv) ? WEXITSTATUS(rv) : -1);
-+	if (p->p_exit_reason != OS_REASON_NULL) {
-+		MIRO_APPEND("reason namespace %u code 0x%llx flags 0x%llx\n",
-+		    p->p_exit_reason->osr_namespace,
-+		    (unsigned long long)p->p_exit_reason->osr_code,
-+		    (unsigned long long)p->p_exit_reason->osr_flags);
++	if (p == current_proc()) {
++		extern void miro_boot_regs(char *, unsigned);
++		char regs[512];
++		miro_boot_regs(regs, sizeof(regs));
++		MIRO_APPEND("%s\n", regs);
 +	} else {
 +		MIRO_APPEND("reason: none\n");
 +	}
@@ -996,7 +992,8 @@
  	if (!proc_should_trigger_panic(p, rv)) {
  		// No panic, bail out
  		return;
-@@ -1849,7 +2046,7 @@
+@@ -1848,8 +2045,8 @@
+ 	const char *prefix_str;
  #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
  	char prefix_str_buf[1024];
  #else

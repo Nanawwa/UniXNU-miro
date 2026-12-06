@@ -1,0 +1,62 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 08] arm: report a refused QUD controller on the panic screen
+
+The QcomXnuUsbDebug module reports every refusal through
+boot_progress_persist(), which this board links as a weak no-op whenever boot
+progress is off. A refused controller is therefore completely silent: no USB
+device appears, the screen shows nothing, and the console that failed to come up
+is the very output that would have explained it.
+
+The panic screen is the one output path already proven to work this early on
+this board, so route an opt-in diagnostic through it.
+
+qcom-usb-diag=1 makes PE_init_kprintf panic() with the module's full status
+after qcom_usb_debug_init() returns false. The argument is absent by default,
+so an ordinary boot is byte-identical.
+
+diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -119,6 +119,42 @@ PE_init_kprintf(void)
+ 	 */
+ 	const bool qcom_usb_ready = qcom_usb_debug_init();
+ 	disable_kprintf_output = !qcom_usb_debug_kprintf_requested;
++	/* qcom-usb-diag=1: a refused controller is otherwise silent on this board.
++	 * The module's own failure line goes to boot_progress_persist(), which this
++	 * port links as a weak no-op wherever boot progress is off, so nothing
++	 * reaches either the screen or a console that failed to come up. The panic
++	 * screen is the one output path already proven to work this early here, so
++	 * the refusal is reported through it. Opt-in keeps an ordinary boot intact.
++	 */
++	if (!qcom_usb_ready) {
++		unsigned int usb_diag = 0;
++		if (PE_parse_boot_argn("qcom-usb-diag", &usb_diag, sizeof(usb_diag)) && usb_diag == 1) {
++			struct qcom_usb_debug_status st;
++			qcom_usb_debug_get_status(&st);
++			panic("QCOM USB REFUSED phase=%u error=%u core=%d qcom=%u restore=%u\n"
++			    "dma_mode=%u lease=%u width=%u hwparams0=%x\n"
++			    "domain result=%u stage=%u bank=%u slot=%u asid=%u\n"
++			    "smr=%llx s2cr=%llx expected=%llx tables=%llx\n"
++			    "vbus saved=%x owned=%u phy saved=%x owned=%u applied=%u\n"
++			    "trace a=%x b=%x n=%u polls=%u events=%u io_failed=%u\n"
++			    "buffer cap=%llu accepted=%llu overflow=%llu pending=%llu\n"
++			    "diag enabled=%u checkpoint=%u",
++			    st.phase, st.error, st.core_result, st.qcom_result, st.restore_result,
++			    st.dma_mode, st.dma_lease_active, st.dma_address_width, st.hwparams0,
++			    st.domain_result, st.domain_stage, st.domain_bank, st.domain_slot, st.domain_asid,
++			    (unsigned long long)st.domain_last_address,
++			    (unsigned long long)st.domain_last_readback,
++			    (unsigned long long)st.domain_last_expected,
++			    (unsigned long long)st.tables_pa,
++			    st.vbus_saved, st.vbus_owned, st.phy_saved, st.phy_owned, st.phy_applied,
++			    st.trace_a, st.trace_b, st.traces, st.poll_calls, st.last_poll_events, st.io_failed,
++			    (unsigned long long)st.buffer_capacity,
++			    (unsigned long long)st.buffer_accepted,
++			    (unsigned long long)st.buffer_overflow,
++			    (unsigned long long)st.buffer_pending,
++			    st.diag_enabled, st.diag_checkpoint);
++		}
++	}
+ #endif
+ 	if (boot_progress_active()) { PE_kputc = boot_progress_putc; return; }
+ 	if (serial_init()) {

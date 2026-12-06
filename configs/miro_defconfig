@@ -72,7 +72,7 @@ CONFIG_XNU_MIRO_BOOT_LOG=y
 # the XNU_QCOM_USB_DEBUG C macro (patches/xnu/07-usb-debug-console.patch) and the
 # same value drives the -force_load of build/miro-usb-debug/libQcomXnuUsbDebug.a in
 # scripts/build-xnu-4k-baseline.sh.
-# CONFIG_XNU_QCOM_USB_DEBUG=y  # off until the QUD patch applies
+CONFIG_XNU_QCOM_USB_DEBUG=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="6DCCF70A-6FD6-403E-ACED-95313CD7CBB8"
@@ -84,6 +84,14 @@ CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="8846FE78-2910-4297-AF97-D59BB6F8FC16"
 # ignition for a test run is the miro-dyld-ignition=1 boot argument.
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+# The shared-cache carrier gate (vm_unix.c native_owner_shared_cache_carrier):
+# with the union layout the cryptex volume is not mounted at
+# /private/preboot/Cryptexes, so the standard preboot-volume check refuses the
+# dyld shared cache file, shared_region_map_and_slide_np leaves the region
+# empty, and dyld aborts with "(no such file, no dyld cache)". The carrier
+# authorizes the cache from the two verified volume UUIDs instead; under the
+# union it accepts on those UUIDs (patch 15 prints MIRO-CARRIER verdicts).
+CONFIG_XNU_OWNER_CACHE_CARRIER=y
 
 CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
 

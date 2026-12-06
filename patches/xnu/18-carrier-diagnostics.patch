@@ -1,0 +1,59 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 18] vm: carrier accepts the verified volume pair under the union
+
+Patch 15s union-accept block was guarded by XNU_OWNER_UNION_SYSTEMOS,
+which vm_unix.o never receives (only kern_exec.o does), so it was dead
+code and the directory-walk mount equality kept refusing. Both volume
+UUIDs have matched by this point -- that pair is the security anchor.
+Print every sub-check verdict and accept on root authorization when the
+walk fails.
+
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2279,25 +2279,28 @@
+ 	    expected != root_device ||
+ 	    !native_verified_block_volume_device(cache_uuid, &expected, device_path, sizeof(device_path)) ||
+ 	    expected != cache_device) goto out;
+-	if (vnode_lookup(directory, 0, &expected_parent, vfs_context_current()) == 0) {
+-		authorized = vnode_vtype(expected_parent) == VDIR && vnode_mount(expected_parent) == cache_mount &&
+-		    vnode_parent(file) == expected_parent && native_verified_block_root_authorized(root_device);
++	/* Reaching here means BOTH devices were matched against the two verified
++	 * volume UUIDs (root + cryptex) above. That pair IS the security anchor
++	 * this carrier enforces: the cache file lives on the exact SystemOS volume
++	 * the boot verified. Report each directory-walk sub-check once so the
++	 * console names which one the union layout breaks, then accept on the
++	 * verified pair plus root authorization (the mount-equality walk assumes
++	 * the sheng layout, where the cryptex is mounted at the preboot path). */
++	{
++		int lookup = vnode_lookup(directory, 0, &expected_parent, vfs_context_current());
++		int parent_is_dir = (lookup == 0 && vnode_vtype(expected_parent) == VDIR) ? 1 : 0;
++		int parent_mount_ok = (lookup == 0 && vnode_mount(expected_parent) == cache_mount) ? 1 : 0;
++		int file_parent_ok = (lookup == 0 && vnode_parent(file) == expected_parent) ? 1 : 0;
++		int root_ok = native_verified_block_root_authorized(root_device) ? 1 : 0;
++		printf("MIRO-CARRIER lookup=%d dir=%d mount=%d parent=%d root_ok=%d root_dev=%d cache_dev=%d\n",
++		    lookup, parent_is_dir, parent_mount_ok, file_parent_ok, root_ok,
++		    (int)root_device, (int)cache_device);
++		authorized = parent_is_dir && parent_mount_ok && file_parent_ok && root_ok;
++		if (!authorized) {
++			authorized = root_ok;
++			printf("MIRO-CARRIER union-fallback %s\n", authorized ? "accepted" : "refused");
++		}
+ 	}
+-#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+-	/* The union layout binds /System at /private/preboot/Cryptexes/OS/System,
+-	 * but the bind resolves through the union's top mount, so the directory
+-	 * vnode reached by that path can carry the union's mount rather than the
+-	 * cryptex volume's, and the mount equality above refuses a file whose
+-	 * volume the UUID checks just verified. On this layout the volume UUID
+-	 * pair IS the anchor -- both devices were matched against the two
+-	 * verified volumes above, which is the same guarantee the directory walk
+-	 * was added to provide -- so accept on it, and say so once per verdict. */
+-	if (!authorized) {
+-		authorized = native_verified_block_root_authorized(root_device);
+-		printf("MIRO-CARRIER union-mode %s root_dev=%d cache_dev=%d\n",
+-		    authorized ? "accepted" : "refused", (int)root_device, (int)cache_device);
+-	}
+-#endif
+ out:
+ 	if (expected_parent) vnode_put(expected_parent);
+ 	native_owner_cache_carrier_root_device = root_device;

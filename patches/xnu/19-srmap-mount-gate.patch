@@ -1,0 +1,33 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 19] vm: report the shared-region mount gate and authorize the union case
+
+native_owner_shared_cache_carrier is only called when the cache vnode
+mount differs from the process root mount. On this union board that
+branch may be skipped altogether, leaving owner_carrier FALSE and the
+scdir gate active. Print the mount equality and both devices once per
+mapping, and treat equal mounts as the standard root-volume case.
+
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2645,6 +2645,21 @@
+ 		assert(rdir_vp != NULL);
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 		boolean_t owner_carrier = FALSE;
++		/* The carrier only runs inside the "different mount" branch. Say which
++		 * case this boot took, so the console shows whether the union made the
++		 * two mounts equal (and therefore skipped the carrier entirely). */
++		printf("MIRO-SRMAP mount_equal=%d file_dev=%d root_dev=%d file=%s\n",
++		    srfmp->vp->v_mount == rdir_vp->v_mount ? 1 : 0,
++		    (int)(vnode_mount(srfmp->vp) ? vnode_specrdev(vfs_devvp(vnode_mount(srfmp->vp))) : -1),
++		    (int)(vnode_mount(rdir_vp) ? vnode_specrdev(vfs_devvp(vnode_mount(rdir_vp))) : -1),
++		    srfmp->vp->v_name ? srfmp->vp->v_name : "-");
++		/* Equal mounts mean the union already composed the cryptex into the
++		 * process root: the standard "cache is on the root volume" case. The
++		 * carrier call site below is skipped entirely then, so record the
++		 * authorization here to keep the later scdir gate consistent. */
++		if (srfmp->vp->v_mount == rdir_vp->v_mount) {
++			owner_carrier = TRUE;
++		}
+ #endif
+ 		if (srfmp->vp->v_mount != rdir_vp->v_mount) {
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER

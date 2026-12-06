@@ -176,6 +176,74 @@ static void boot_log_writer_impl(int in_thread)
     ok &= native_ufs_log_write(LogSlotFirst + (uint64_t)(h.slots_written % slot_count) * LogSlotBlocks, LogSlotBlocks, boot_log_buffer);
     memset(boot_log_buffer, 0, LogMsgBlocks * LogBlock);
     h.msg_bytes = copy_msgbuf(boot_log_buffer);
+    {
+        /* msg_bufx is not necessarily zero here: the message buffer can still
+         * hold an older boot's text, and then the window shows that instead of
+         * this run. The printf ring captures every kprintf regardless of the
+         * console sink and wraps, so ask it for the newest window in order and
+         * prefer it whenever it has anything. */
+        extern size_t miro_log_copy(char *, size_t);
+        size_t ring_bytes = miro_log_copy((char *)boot_log_buffer,
+            LogMsgBlocks * LogBlock);
+        if (ring_bytes) {
+            h.msg_bytes = (uint32_t)ring_bytes;
+        }
+        /* Self-describing head: the reader must not have to guess whether these
+         * blocks hold this boot's console or an older boot's msgbuf. */
+        char banner[64];
+        int banner_len = snprintf(banner, sizeof banner, "MIROSRC=%s ring=%u msg=%u",
+            ring_bytes ? "ring" : "msgbuf", (unsigned)ring_bytes,
+            (unsigned)h.msg_bytes);
+        if (banner_len > 0 && (size_t)banner_len < sizeof banner) {
+            memcpy(boot_log_buffer, banner, (size_t)banner_len);
+        }
+    }
+    /* The window above depends on native_ufs_log_open; when that refuses, the
+     * reader keeps seeing whatever an older boot left in those blocks. The oops
+     * partition does not depend on it and the Linux reader always pulls it, so
+     * the newest console text also goes there, every third round. */
+    {
+        extern size_t miro_log_copy(char *, size_t);
+        extern int native_ufs_oops_log_write(uint32_t, const char *, uint32_t)
+            __attribute__((weak_import));
+        static uint8_t oops_text[60 * 1024];
+        static uint32_t oops_seq;
+        if (&native_ufs_oops_log_write && (h.rounds % 3) == 0) {
+            size_t oops_bytes = miro_log_copy((char *)oops_text, sizeof oops_text);
+            if (oops_bytes) {
+                (void)native_ufs_oops_log_write(++oops_seq,
+                    (const char *)oops_text, (uint32_t)oops_bytes);
+            }
+        }
+    }
+    /* Last resort channel: magic block plus this text in the crash-log
+     * partition, which the reader always pulls. It needs only a ready host, so
+     * it survives a refused window, a refused oops window and a refused probe. */
+    {
+        extern size_t miro_log_copy(char *, size_t);
+        extern int native_ufs_diag_write(uint32_t, const char *, uint32_t)
+            __attribute__((weak_import));
+        static uint8_t diag_text[28 * 1024];
+        static uint32_t diag_seq;
+        if (&native_ufs_diag_write && (h.rounds % 2) == 0) {
+            /* Always emit a record: a silent channel cannot be told apart from
+             * a broken one. The head states the counters, so an empty ring is
+             * visible as ring=0 rather than as no output at all. */
+            enum { kHead = 160 };
+            size_t ring_bytes = miro_log_copy((char *)diag_text + kHead,
+                sizeof diag_text - kHead);
+            char head[kHead];
+            int head_len = snprintf(head, sizeof head,
+                "round=%u uptime=%u ring=%u state=%u errors=%u\n",
+                (unsigned)h.rounds, (unsigned)now, (unsigned)ring_bytes,
+                (unsigned)h.state, (unsigned)h.write_errors);
+            if (head_len > 0 && (size_t)head_len < sizeof head) {
+                memcpy(diag_text, head, (size_t)head_len);
+                (void)native_ufs_diag_write(++diag_seq, (const char *)diag_text,
+                    (uint32_t)((size_t)head_len + ring_bytes));
+            }
+        }
+    }
     ok &= native_ufs_log_write(LogMsgFirst, LogMsgBlocks, boot_log_buffer);
     if (ok) ++h.slots_written;
     else ++h.write_errors;

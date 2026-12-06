@@ -1,0 +1,27 @@
+From: UniXNU-miro <noreply@localhost>
+Subject: [PATCH 17] crash: mirror the record into the console ring
+
+The oops record keeps being wiped: the reset lands in Android, whose
+mtdoops console overwrites the oops partition before the reader reaches
+it. The console ring, however, is copied into the MIROLOG2 window (the
+root partition tail) every two seconds by BootLog, and that window is
+past anything Android writes. Mirror the record text into the ring; the
+dying thread busy-waits below, so the tick has time to land it.
+
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1920,6 +1920,14 @@
+ 	}
+ #undef MIRO_APPEND
+ 	native_ufs_panic_write(text, (unsigned long)at);
++	/* Mirror the record into the console ring: BootLog's tick copies the ring
++	 * into the MIROLOG2 window (the root partition's tail) every two seconds,
++	 * and that window is past everything Android writes — three oops records
++	 * were lost to the board's own recovery booting Android, whose mtdoops
++	 * console overwrites the oops partition before the reader reaches it. The
++	 * dying thread also busy-waits below before the reset, so the tick has
++	 * time to land the text on the medium. */
++	printf("%s\n", text);
+ 	/* Unattended debugging: the crash record is on the medium now, so
+ 	 * return to fastboot on its own. The old timer lived in the log tick,
+ 	 * which never runs because the MIROLOG2 ring has never been written.
